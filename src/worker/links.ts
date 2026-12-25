@@ -17,6 +17,7 @@ import {
 import { isKeyAllowedForActor } from './auth.js';
 import { errorResponse, jsonResponse, resolvePublicBaseUrl, type WorkerEnv } from './env.js';
 import { handleServeObject } from './objects.js';
+import { loadPolicy } from './policy.js';
 import { invalidateStatsCache } from './stats.js';
 
 export function shortLinkStorageKey(slug: string): string {
@@ -50,9 +51,14 @@ function isLinkOwnedByActor(record: ShortLinkRecord, actor: AuthActor): boolean 
 
 /**
  * O(1) 翻页级统计协作者名下短链条数：优先直接从 R2 list 的 customMetadata 读取 owner_id，
- * 避免对全站上千条短链逐一 GET 触发 Workers 子请求上限。
+ * 避免对全站上千条短链逐一 GET 触发 Workers 子请求上限；传入 stopAt 时达到上限即早停。
  */
-export async function countLinksByActor(bucket: R2Bucket, actor: AuthActor): Promise<number> {
+export async function countLinksByActor(
+  bucket: R2Bucket,
+  actor: AuthActor,
+  stopAt?: number,
+): Promise<number> {
+  const hasStop = typeof stopAt === 'number' && Number.isFinite(stopAt) && stopAt > 0;
   const targetOwnerId = actorOwnerId(actor);
   let count = 0;
   let cursor: string | undefined;
@@ -68,9 +74,15 @@ export async function countLinksByActor(bucket: R2Bucket, actor: AuthActor): Pro
       if (!o.key.endsWith('.json')) continue;
       const meta = o.customMetadata;
       if (meta?.owner_id) {
-        if (meta.owner_id === targetOwnerId) count++;
+        if (meta.owner_id === targetOwnerId) {
+          count++;
+          if (hasStop && count >= stopAt) return count;
+        }
       } else if (meta?.owner) {
-        if (meta.owner === actor.name) count++;
+        if (meta.owner === actor.name) {
+          count++;
+          if (hasStop && count >= stopAt) return count;
+        }
       } else {
         missingMetaKeys.push(o.key);
       }
@@ -88,7 +100,10 @@ export async function countLinksByActor(bucket: R2Bucket, actor: AuthActor): Pro
         }),
       );
       for (const rec of fallback) {
-        if (rec && isLinkOwnedByActor(rec, actor)) count++;
+        if (rec && isLinkOwnedByActor(rec, actor)) {
+          count++;
+          if (hasStop && count >= stopAt) return count;
+        }
       }
     }
     if (!listed.truncated) break;
@@ -130,7 +145,7 @@ export async function createShortLinkInternal(
       throw new ShortLinkError('管理员已关闭协作者短链功能', 403, 'links_disabled');
     }
     if (maxLinks > 0) {
-      const currentCount = await countLinksByActor(bucket, actor);
+      const currentCount = await countLinksByActor(bucket, actor, maxLinks);
       if (currentCount >= maxLinks) {
         throw new ShortLinkError(
           `已达到个人短链软上限 (${maxLinks} 条)，请先删除旧短链后再创建`,
@@ -146,27 +161,7 @@ export async function createShortLinkInternal(
     throw new ShortLinkError('Cannot create short link to an image outside your allowed prefix', 403);
   }
 
-  let slug: string;
-  if (input.slug && input.slug.trim()) {
-    slug = normalizeSlug(input.slug);
-    const exists = await bucket.head(shortLinkStorageKey(slug));
-    if (exists) {
-      throw new ShortLinkError(`Short link slug "${slug}" already exists`, 409);
-    }
-  } else {
-    slug = '';
-    for (let i = 0; i < 6; i++) {
-      const candidate = generateShortSlug(6);
-      const exists = await bucket.head(shortLinkStorageKey(candidate));
-      if (!exists) {
-        slug = candidate;
-        break;
-      }
-    }
-    if (!slug) {
-      throw new ShortLinkError('Failed to generate unique short link slug', 500);
-    }
-  }
+  const explicitSlug = input.slug && input.slug.trim() ? normalizeSlug(input.slug) : '';
 
   let expiresAt: string | undefined;
   if (input.ttl !== undefined && input.ttl !== '') {
@@ -196,8 +191,7 @@ export async function createShortLinkInternal(
 
   const nowIso = new Date().toISOString();
   const ownerId = actorOwnerId(actor);
-  const record: ShortLinkRecord = {
-    slug,
+  const baseFields = {
     target,
     targetType,
     mode,
@@ -210,14 +204,46 @@ export async function createShortLinkInternal(
     createdAt: nowIso,
     updatedAt: nowIso,
   };
-
-  await bucket.put(shortLinkStorageKey(slug), JSON.stringify(record, null, 2), {
+  const putOptions: R2PutOptions = {
     httpMetadata: { contentType: 'application/json; charset=utf-8' },
     customMetadata: {
       owner: actor.name,
       owner_id: ownerId,
     },
-  });
+    onlyIf: { etagDoesNotMatch: '*' },
+  };
+
+  let record: ShortLinkRecord | null = null;
+  if (explicitSlug) {
+    const candidate: ShortLinkRecord = { slug: explicitSlug, ...baseFields };
+    const written = await bucket.put(
+      shortLinkStorageKey(explicitSlug),
+      JSON.stringify(candidate, null, 2),
+      putOptions,
+    );
+    if (!written) {
+      throw new ShortLinkError(`Short link slug "${explicitSlug}" already exists`, 409);
+    }
+    record = candidate;
+  } else {
+    for (let i = 0; i < 8; i++) {
+      const slug = generateShortSlug(6);
+      const candidate: ShortLinkRecord = { slug, ...baseFields };
+      const written = await bucket.put(
+        shortLinkStorageKey(slug),
+        JSON.stringify(candidate, null, 2),
+        putOptions,
+      );
+      if (written) {
+        record = candidate;
+        break;
+      }
+    }
+    if (!record) {
+      throw new ShortLinkError('Failed to generate unique short link slug', 500);
+    }
+  }
+
   invalidateStatsCache();
   return record;
 }
@@ -227,7 +253,7 @@ export async function handleResolveShortLink(
   env: WorkerEnv,
   ctx: ExecutionContext | undefined,
   rawSlug: string,
-  policy: PolicyConfig,
+  policy?: PolicyConfig,
 ): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return new Response('Method Not Allowed', { status: 405 });
@@ -258,10 +284,11 @@ export async function handleResolveShortLink(
   }
 
   if (record.targetType === 'image') {
+    const resolvedPolicy = policy ?? (await loadPolicy(env.BUCKET));
     if (record.mode === 'proxy') {
-      return handleServeObject(request, env, ctx, record.target, policy);
+      return handleServeObject(request, env, ctx, record.target, resolvedPolicy);
     }
-    const baseUrl = resolvePublicBaseUrl(request, env, policy);
+    const baseUrl = resolvePublicBaseUrl(request, env, resolvedPolicy);
     const dest = buildPublicUrl(baseUrl, record.target);
     return new Response(null, {
       status: record.statusCode || 302,

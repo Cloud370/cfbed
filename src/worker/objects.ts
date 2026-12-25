@@ -44,7 +44,12 @@ import {
   type WorkerEnv,
 } from './env.js';
 import { createShortLinkInternal } from './links.js';
-import { computePrefixBytes, getCacheEpoch, invalidateStatsCache } from './stats.js';
+import {
+  computePrefixBytes,
+  getMediaCacheEpoch,
+  invalidateMediaCache,
+  summarizeListedObjects,
+} from './stats.js';
 
 interface CachedListedObject {
   key: string;
@@ -52,8 +57,11 @@ interface CachedListedObject {
   etag: string;
   httpEtag?: string;
   uploaded: Date;
-  httpMetadata?: R2HTTPMetadata;
-  customMetadata?: Record<string, string>;
+  contentType: string;
+  visibility: ObjectVisibility;
+  disabled: boolean;
+  owner: string;
+  originalName?: string;
 }
 
 interface ObjectListCacheEntry {
@@ -78,7 +86,7 @@ async function listAllObjectsForPrefix(
   forceFresh = false,
 ): Promise<{ objects: CachedListedObject[]; truncated: boolean; nextCursor: string | null }> {
   const now = Date.now();
-  const epoch = getCacheEpoch();
+  const epoch = getMediaCacheEpoch();
   const cached = objectListCache.get(effectivePrefix);
   if (
     !forceFresh &&
@@ -109,14 +117,19 @@ async function listAllObjectsForPrefix(
 
     for (const obj of listed.objects) {
       if (obj.key.startsWith(INTERNAL_PREFIX)) continue;
+      const meta = obj.customMetadata ?? {};
+      const originalName = decodeMetadataValue(meta.original_name);
       objects.push({
         key: obj.key,
         size: obj.size,
         etag: obj.etag,
         httpEtag: obj.httpEtag,
         uploaded: obj.uploaded,
-        httpMetadata: obj.httpMetadata,
-        customMetadata: obj.customMetadata,
+        contentType: obj.httpMetadata?.contentType || detectMimeType(obj.key),
+        visibility: meta.visibility === 'private' ? 'private' : 'public',
+        disabled: meta.disabled === '1',
+        owner: meta.owner || 'admin',
+        ...(originalName ? { originalName } : {}),
       });
     }
 
@@ -159,25 +172,49 @@ function escapeMarkdownAlt(name: string): string {
   return name.replace(/[\[\]\r\n]/g, '');
 }
 
+function normalizeListedItem(
+  obj:
+    | CachedListedObject
+    | (Pick<R2Object, 'key' | 'size' | 'etag' | 'uploaded' | 'httpMetadata' | 'customMetadata'> & {
+        httpEtag?: string;
+      }),
+): CachedListedObject {
+  if ('visibility' in obj && 'contentType' in obj) {
+    return obj;
+  }
+  const meta = obj.customMetadata ?? {};
+  const originalName = decodeMetadataValue(meta.original_name);
+  return {
+    key: obj.key,
+    size: obj.size,
+    etag: obj.etag,
+    httpEtag: obj.httpEtag,
+    uploaded: obj.uploaded,
+    contentType: obj.httpMetadata?.contentType || detectMimeType(obj.key),
+    visibility: meta.visibility === 'private' ? 'private' : 'public',
+    disabled: meta.disabled === '1',
+    owner: meta.owner || 'admin',
+    ...(originalName ? { originalName } : {}),
+  };
+}
+
 async function toObjectItem(
-  obj: Pick<R2Object, 'key' | 'size' | 'etag' | 'uploaded' | 'httpMetadata' | 'customMetadata'> & {
-    httpEtag?: string;
-  },
+  raw:
+    | CachedListedObject
+    | (Pick<R2Object, 'key' | 'size' | 'etag' | 'uploaded' | 'httpMetadata' | 'customMetadata'> & {
+        httpEtag?: string;
+      }),
   baseUrl: string,
   policy: PolicyConfig,
   signingSecret?: string,
 ): Promise<ObjectItem & { previewUrl: string }> {
-  const meta = obj.customMetadata ?? {};
-  const visibility: ObjectVisibility = meta.visibility === 'private' ? 'private' : 'public';
+  const obj = normalizeListedItem(raw);
   const effectiveVisibility: ObjectVisibility =
-    visibility === 'private' || isKeyInPrivatePrefix(obj.key, policy.privatePrefixes)
+    obj.visibility === 'private' || isKeyInPrivatePrefix(obj.key, policy.privatePrefixes)
       ? 'private'
       : 'public';
-  const disabled = meta.disabled === '1';
-  const contentType = obj.httpMetadata?.contentType || detectMimeType(obj.key);
   const url = buildPublicUrl(baseUrl, obj.key);
-  const originalName = decodeMetadataValue(meta.original_name);
-  const label = originalName || obj.key.split('/').pop() || obj.key;
+  const label = obj.originalName || obj.key.split('/').pop() || obj.key;
 
   let previewUrl = url;
   if (effectiveVisibility === 'private' && signingSecret) {
@@ -191,17 +228,166 @@ async function toObjectItem(
     group: extractGroupFromKey(obj.key),
     size: obj.size,
     etag: obj.httpEtag || obj.etag,
-    contentType,
+    contentType: obj.contentType,
     uploaded: obj.uploaded.toISOString(),
-    visibility,
+    visibility: obj.visibility,
     effectiveVisibility,
-    disabled,
-    owner: meta.owner || 'admin',
-    ...(originalName ? { originalName } : {}),
+    disabled: obj.disabled,
+    owner: obj.owner,
+    ...(obj.originalName ? { originalName: obj.originalName } : {}),
     url,
     previewUrl,
     markdown: `![${escapeMarkdownAlt(label)}](${url})`,
   };
+}
+
+function stripEtagDecorators(tag: string): string {
+  let s = tag.trim();
+  if (s.startsWith('W/') || s.startsWith('w/')) {
+    s = s.slice(2).trim();
+  }
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    s = s.slice(1, -1);
+  }
+  return s;
+}
+
+function splitEtagList(header: string): string[] {
+  const tags: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < header.length; i++) {
+    const ch = header[i]!;
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      current += ch;
+    } else if (ch === ',' && !inQuotes) {
+      if (current.trim()) tags.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) tags.push(current.trim());
+  return tags;
+}
+
+export function matchesIfNoneMatch(header: string | null, currentEtag: string): boolean {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (!trimmed) return false;
+  const target = stripEtagDecorators(currentEtag);
+  if (!target) return false;
+  for (const token of splitEtagList(trimmed)) {
+    if (token === '*') return true;
+    if (stripEtagDecorators(token) === target) return true;
+  }
+  return false;
+}
+
+function matchesIfRange(header: string | null, currentEtag: string, uploaded?: Date): boolean {
+  if (!header) return true;
+  const trimmed = header.trim();
+  if (!trimmed) return true;
+  // RFC 9110 §13.1.5: If-Range 对 ETag 要求强匹配（弱 ETag 必须回退返回完整 200）
+  if (trimmed.startsWith('W/') || trimmed.startsWith('w/')) {
+    return false;
+  }
+  if (trimmed.startsWith('"')) {
+    return !currentEtag.startsWith('W/') && trimmed === currentEtag;
+  }
+  if (uploaded) {
+    const parsed = Date.parse(trimmed);
+    if (!Number.isNaN(parsed)) {
+      return Math.floor(uploaded.getTime() / 1000) === Math.floor(parsed / 1000);
+    }
+  }
+  return false;
+}
+
+async function releaseBody(body: ReadableStream<Uint8Array> | null | undefined): Promise<void> {
+  if (body && typeof body.cancel === 'function') {
+    try {
+      await body.cancel();
+    } catch {
+      // 忽略流释放异常
+    }
+  }
+}
+
+function buildObjectResponse(
+  request: Request,
+  key: string,
+  object: R2Object | R2ObjectBody,
+  policy: PolicyConfig,
+  opts: {
+    isPrivateObj: boolean;
+    hasValidSig: boolean;
+    isAdminBypass: boolean;
+    rangeSpec?: { offset: number; length: number };
+    totalSizeForRange?: number;
+  },
+): Response {
+  const etag = object.httpEtag || `"${object.etag}"`;
+  const contentType = object.httpMetadata?.contentType || detectMimeType(key);
+  const headers = new Headers();
+  headers.set('Content-Type', contentType);
+  headers.set('ETag', etag);
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Accept-Ranges', 'bytes');
+
+  let status = 200;
+  if (opts.rangeSpec && opts.totalSizeForRange !== undefined) {
+    status = 206;
+    const end = opts.rangeSpec.offset + opts.rangeSpec.length - 1;
+    headers.set('Content-Range', `bytes ${opts.rangeSpec.offset}-${end}/${opts.totalSizeForRange}`);
+    headers.set('Content-Length', String(opts.rangeSpec.length));
+  } else {
+    headers.set('Content-Length', String(object.size));
+  }
+
+  // 防止 SVG/HTML 等非安全内联格式在同域执行脚本窃取管理页令牌
+  if (!isSafeInlineMime(contentType)) {
+    headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
+    headers.set(
+      'Content-Disposition',
+      `inline; filename="${encodeURIComponent(key.split('/').pop() || 'file')}"`,
+    );
+  }
+
+  if (opts.isPrivateObj || opts.hasValidSig || opts.isAdminBypass) {
+    headers.set('Cache-Control', 'private, no-store');
+  } else {
+    headers.set('Cache-Control', `public, max-age=${policy.cacheMaxAge}`);
+  }
+
+  const body = request.method === 'HEAD' ? null : (object as R2ObjectBody).body;
+  return new Response(body, { status, headers });
+}
+
+async function putEdgeCache(
+  cache: Cache,
+  cacheRequest: Request,
+  response: Response,
+  ctx?: ExecutionContext,
+): Promise<void> {
+  const putPromise = cache.put(cacheRequest, response.clone()).catch(() => {});
+  if (ctx) {
+    ctx.waitUntil(putPromise);
+  } else {
+    await putPromise;
+  }
+}
+
+/** 包装 Edge Cache HIT 响应：保留 Age 等原头，同时按当前策略刷新 Cache-Control max-age */
+function applyEdgeCacheResponse(hit: Response, cacheMaxAge: number): Response {
+  const headers = new Headers(hit.headers);
+  headers.set('Cache-Control', `public, max-age=${cacheMaxAge}`);
+  return new Response(hit.body, {
+    status: hit.status,
+    statusText: hit.statusText,
+    headers,
+  });
 }
 
 async function purgeKeyCaches(request: Request, policy: PolicyConfig, key: string): Promise<void> {
@@ -231,13 +417,15 @@ export async function handleServeObject(
   }
 
   const url = new URL(request.url);
-  const signingSecret = await resolveSigningSecret(env);
   const expParam = url.searchParams.get('exp');
   const sigParam = url.searchParams.get('sig');
-  const hasValidSig =
-    expParam && sigParam
-      ? await verifyObjectSignature(key, expParam, sigParam, signingSecret)
-      : false;
+  let hasValidSig = false;
+  if (expParam && sigParam) {
+    const signingSecret = await resolveSigningSecret(env);
+    if (signingSecret) {
+      hasValidSig = await verifyObjectSignature(key, expParam, sigParam, signingSecret);
+    }
+  }
 
   // 如果全局公网访问关闭，仅允许签名外链或已认证管理员直读
   let isAdminBypass = false;
@@ -274,9 +462,121 @@ export async function handleServeObject(
 
   const rangeHeader = request.headers.get('Range');
   const hasRange = Boolean(rangeHeader && /^bytes=/i.test(rangeHeader.trim()));
+  const ifNoneMatch = request.headers.get('If-None-Match');
+  const ifRange = request.headers.get('If-Range');
 
-  // 先向强一致的 R2 HEAD 校验最新状态与 ETag：保证转私有、禁用、删除在所有 Cloudflare 地区立刻生效，
-  // 且命中 Edge Cache 时直接返回缓存体免读对象正文
+  const cache = getDefaultCache();
+  const eligibleForEdgeCache =
+    cache !== null &&
+    request.method === 'GET' &&
+    !hasRange &&
+    !hasValidSig &&
+    !isAdminBypass &&
+    !inPrivatePrefix &&
+    policy.publicAccess &&
+    policy.cacheMaxAge > 0;
+  const cacheRequest = eligibleForEdgeCache
+    ? new Request(`${url.origin}/${encodePathSegments(key)}`, { method: 'GET' })
+    : null;
+
+  // 路径 1：可走 Edge Cache 且无 If-None-Match 的公开 GET
+  // 先查边缘缓存：MISS 时直接单次 R2 GET（避免 HEAD→GET 双读）；HIT 时以 R2 HEAD 强一致校验后返回缓存体
+  if (eligibleForEdgeCache && !ifNoneMatch && cache && cacheRequest) {
+    let hit: Response | undefined;
+    try {
+      hit = await cache.match(cacheRequest);
+    } catch {
+      hit = undefined;
+    }
+
+    if (hit) {
+      const headObj = await env.BUCKET.head(key);
+      if (!headObj) {
+        await releaseBody(hit.body);
+        return new Response('Not Found', { status: 404 });
+      }
+      const headMeta = headObj.customMetadata ?? {};
+      if (headMeta.disabled === '1') {
+        await releaseBody(hit.body);
+        return new Response('Forbidden: Object is disabled', {
+          status: 403,
+          headers: { 'Cache-Control': 'no-store' },
+        });
+      }
+      if (headMeta.visibility === 'private') {
+        await releaseBody(hit.body);
+        return new Response('Forbidden: Signed URL required', {
+          status: 403,
+          headers: { 'Cache-Control': 'no-store' },
+        });
+      }
+      const headEtag = headObj.httpEtag || `"${headObj.etag}"`;
+      if (hit.headers.get('ETag') === headEtag) {
+        return applyEdgeCacheResponse(hit, policy.cacheMaxAge);
+      }
+      await releaseBody(hit.body);
+    }
+
+    // Cache MISS 或 ETag 已变化：单次 R2 GET 取元数据与正文流并写回边缘缓存
+    const object = await env.BUCKET.get(key);
+    if (!object) {
+      return new Response('Not Found', { status: 404 });
+    }
+    const meta = object.customMetadata ?? {};
+    if (meta.disabled === '1') {
+      await releaseBody(object.body);
+      return new Response('Forbidden: Object is disabled', {
+        status: 403,
+        headers: { 'Cache-Control': 'no-store' },
+      });
+    }
+    if (meta.visibility === 'private') {
+      await releaseBody(object.body);
+      return new Response('Forbidden: Signed URL required', {
+        status: 403,
+        headers: { 'Cache-Control': 'no-store' },
+      });
+    }
+    const response = buildObjectResponse(request, key, object, policy, {
+      isPrivateObj: false,
+      hasValidSig: false,
+      isAdminBypass: false,
+    });
+    await putEdgeCache(cache, cacheRequest, response, ctx);
+    return response;
+  }
+
+  // 路径 2：不走 Edge Cache 且无 Range、无 If-None-Match 的普通 GET（签名私有文件、管理员直读、cacheMaxAge=0、无 Cache API）
+  // 直接单次 R2 GET 合并元数据校验与正文流，省去 1 次 HEAD 与 RTT 且无 HEAD→GET 版本差
+  if (!eligibleForEdgeCache && request.method === 'GET' && !hasRange && !ifNoneMatch) {
+    const object = await env.BUCKET.get(key);
+    if (!object) {
+      return new Response('Not Found', { status: 404 });
+    }
+    const meta = object.customMetadata ?? {};
+    if (meta.disabled === '1' && !isAdminBypass) {
+      await releaseBody(object.body);
+      return new Response('Forbidden: Object is disabled', {
+        status: 403,
+        headers: { 'Cache-Control': 'no-store' },
+      });
+    }
+    const isPrivateObj = inPrivatePrefix || meta.visibility === 'private';
+    if (isPrivateObj && !hasValidSig && !isAdminBypass) {
+      await releaseBody(object.body);
+      return new Response('Forbidden: Signed URL required', {
+        status: 403,
+        headers: { 'Cache-Control': 'no-store' },
+      });
+    }
+    return buildObjectResponse(request, key, object, policy, {
+      isPrivateObj,
+      hasValidSig,
+      isAdminBypass,
+    });
+  }
+
+  // 路径 3：HEAD / Range / 带 If-None-Match 的条件请求，先走强一致 R2 HEAD
   const headObj = await env.BUCKET.head(key);
   if (!headObj) {
     return new Response('Not Found', { status: 404 });
@@ -299,39 +599,37 @@ export async function handleServeObject(
   }
 
   const headEtag = headObj.httpEtag || `"${headObj.etag}"`;
-  const ifNoneMatch = request.headers.get('If-None-Match');
-  if (!hasRange && ifNoneMatch && (ifNoneMatch === headEtag || ifNoneMatch === headObj.etag)) {
+  const noStoreCacheControl = isPrivateObj || hasValidSig || isAdminBypass;
+  // RFC 9110 §13.2.2 / §14.2: If-None-Match 优先于 Range 评估，匹配时直接返回 304
+  if (matchesIfNoneMatch(ifNoneMatch, headEtag)) {
     return new Response(null, {
       status: 304,
       headers: {
         ETag: headEtag,
-        'Cache-Control': isPrivateObj
+        'Cache-Control': noStoreCacheControl
           ? 'private, no-store'
           : `public, max-age=${policy.cacheMaxAge}`,
       },
     });
   }
 
-  // 仅对公开、非签名、非私有、非禁用、非 Range 的 GET 尝试命中 Edge Cache（校验 ETag 与 R2 一致才放行）
-  const cache = getDefaultCache();
-  const canUseEdgeCache =
-    cache !== null &&
-    request.method === 'GET' &&
-    !hasRange &&
-    !hasValidSig &&
-    !isAdminBypass &&
-    !isPrivateObj &&
-    headMeta.disabled !== '1' &&
-    policy.publicAccess;
+  if (request.method === 'HEAD') {
+    return buildObjectResponse(request, key, headObj, policy, {
+      isPrivateObj,
+      hasValidSig,
+      isAdminBypass,
+    });
+  }
 
-  const cacheKeyUrl = `${url.origin}/${encodePathSegments(key)}`;
-  const cacheRequest = new Request(cacheKeyUrl, { method: 'GET' });
-
-  if (canUseEdgeCache) {
+  // 若是可走 Edge Cache 的公开 GET（带 If-None-Match 但未命中 304），仍尝试命中边缘缓存
+  if (eligibleForEdgeCache && cache && cacheRequest && !isPrivateObj && headMeta.disabled !== '1') {
     try {
       const hit = await cache.match(cacheRequest);
-      if (hit && hit.headers.get('ETag') === headEtag) {
-        return hit;
+      if (hit) {
+        if (hit.headers.get('ETag') === headEtag) {
+          return applyEdgeCacheResponse(hit, policy.cacheMaxAge);
+        }
+        await releaseBody(hit.body);
       }
     } catch {
       // 忽略边缘缓存不可用异常
@@ -340,7 +638,8 @@ export async function handleServeObject(
 
   let rangeSpec: { offset: number; length: number } | undefined;
   let totalSizeForRange: number | undefined;
-  if (request.method === 'GET' && hasRange && rangeHeader) {
+  const applyRange = hasRange && matchesIfRange(ifRange, headEtag, headObj.uploaded);
+  if (applyRange && rangeHeader) {
     totalSizeForRange = headObj.size;
     const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
     if (!match || (!match[1] && !match[2])) {
@@ -380,58 +679,68 @@ export async function handleServeObject(
     rangeSpec = { offset: start, length: end - start + 1 };
   }
 
-  const object =
-    request.method === 'HEAD'
-      ? headObj
-      : rangeSpec
-        ? await env.BUCKET.get(key, { range: rangeSpec })
-        : await env.BUCKET.get(key);
-  if (!object) {
-    return new Response('Not Found', { status: 404 });
-  }
-
-  const meta = object.customMetadata ?? headMeta;
-  const etag = object.httpEtag || `"${object.etag}"`;
-
-  const contentType = object.httpMetadata?.contentType || detectMimeType(key);
-  const headers = new Headers();
-  headers.set('Content-Type', contentType);
-  headers.set('ETag', etag);
-  headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('Accept-Ranges', 'bytes');
-
-  let status = 200;
-  if (rangeSpec && totalSizeForRange !== undefined) {
-    status = 206;
-    const end = rangeSpec.offset + rangeSpec.length - 1;
-    headers.set('Content-Range', `bytes ${rangeSpec.offset}-${end}/${totalSizeForRange}`);
-    headers.set('Content-Length', String(rangeSpec.length));
-  } else {
-    headers.set('Content-Length', String(object.size));
-  }
-
-  // 防止 SVG/HTML 等非安全内联格式在同域执行脚本窃取管理页令牌
-  if (!isSafeInlineMime(contentType)) {
-    headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
-    headers.set('Content-Disposition', `inline; filename="${encodeURIComponent(key.split('/').pop() || 'file')}"`);
-  }
-
-  if (isPrivateObj || hasValidSig || isAdminBypass) {
-    headers.set('Cache-Control', 'private, no-store');
-  } else {
-    headers.set('Cache-Control', `public, max-age=${policy.cacheMaxAge}`);
-  }
-
-  const body = request.method === 'HEAD' ? null : (object as R2ObjectBody).body;
-  const response = new Response(body, { status, headers });
-
-  if (canUseEdgeCache && status === 200 && !isPrivateObj && meta.disabled !== '1' && policy.cacheMaxAge > 0) {
-    const putPromise = cache.put(cacheRequest, response.clone()).catch(() => {});
-    if (ctx) {
-      ctx.waitUntil(putPromise);
-    } else {
-      await putPromise;
+  let activeRangeSpec = rangeSpec;
+  let activeTotalSize = totalSizeForRange;
+  let object: R2Object | R2ObjectBody | null;
+  if (activeRangeSpec) {
+    object = await env.BUCKET.get(key, {
+      range: activeRangeSpec,
+      onlyIf: { etagMatches: headObj.etag },
+    });
+    if (!object) {
+      return new Response('Not Found', { status: 404 });
     }
+    // HEAD→GET 期间若对象已被同名覆盖（R2 条件读取返回无 body 的 R2Object），
+    // 回退读取最新完整对象并按最新元数据校验权限，避免跨版本拼接（If-Range 版本变化同样回退 200）
+    if (!('body' in object) || !object.body) {
+      activeRangeSpec = undefined;
+      activeTotalSize = undefined;
+      object = await env.BUCKET.get(key);
+      if (!object) {
+        return new Response('Not Found', { status: 404 });
+      }
+    }
+  } else {
+    object = await env.BUCKET.get(key);
+    if (!object) {
+      return new Response('Not Found', { status: 404 });
+    }
+  }
+
+  const meta = object.customMetadata ?? {};
+  if (meta.disabled === '1' && !isAdminBypass) {
+    await releaseBody((object as R2ObjectBody).body);
+    return new Response('Forbidden: Object is disabled', {
+      status: 403,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+  const finalIsPrivate = inPrivatePrefix || meta.visibility === 'private';
+  if (finalIsPrivate && !hasValidSig && !isAdminBypass) {
+    await releaseBody((object as R2ObjectBody).body);
+    return new Response('Forbidden: Signed URL required', {
+      status: 403,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+
+  const response = buildObjectResponse(request, key, object, policy, {
+    isPrivateObj: finalIsPrivate,
+    hasValidSig,
+    isAdminBypass,
+    rangeSpec: activeRangeSpec,
+    totalSizeForRange: activeTotalSize,
+  });
+
+  if (
+    eligibleForEdgeCache &&
+    cache &&
+    cacheRequest &&
+    response.status === 200 &&
+    !finalIsPrivate &&
+    meta.disabled !== '1'
+  ) {
+    await putEdgeCache(cache, cacheRequest, response, ctx);
   }
 
   return response;
@@ -607,14 +916,26 @@ export async function handleUpload(
     );
   }
 
-  // 协作者轻量软空间配额（独立只扫该协作者目录，不读短链；覆盖上传按体积差额计算）
+  // 协作者轻量软空间配额（独立只扫该协作者目录，不读短链；无覆盖上传时超额早停，覆盖上传按体积差额计算）
   if (actor.role === 'member' && actor.quotaMb && actor.quotaMb > 0 && actor.allowedPrefix) {
     const quotaBytes = actor.quotaMb * 1024 * 1024;
-    const [usedBytes, existingObj] = await Promise.all([
-      computePrefixBytes(env.BUCKET, actor.allowedPrefix),
-      explicitKey ? env.BUCKET.head(key) : Promise.resolve(null),
-    ]);
-    const deltaBytes = Math.max(0, incomingBytes - (existingObj?.size ?? 0));
+    let usedBytes: number;
+    let deltaBytes: number;
+    if (explicitKey) {
+      const [bytesUsed, existingObj] = await Promise.all([
+        computePrefixBytes(env.BUCKET, actor.allowedPrefix),
+        env.BUCKET.head(key),
+      ]);
+      usedBytes = bytesUsed;
+      deltaBytes = Math.max(0, incomingBytes - (existingObj?.size ?? 0));
+    } else {
+      deltaBytes = incomingBytes;
+      usedBytes = await computePrefixBytes(
+        env.BUCKET,
+        actor.allowedPrefix,
+        quotaBytes - incomingBytes,
+      );
+    }
     if (usedBytes + deltaBytes > quotaBytes) {
       return errorResponse(
         request,
@@ -644,10 +965,12 @@ export async function handleUpload(
   });
 
   await purgeKeyCaches(request, policy, key);
-  invalidateStatsCache();
+  invalidateMediaCache();
 
   const baseUrl = resolvePublicBaseUrl(request, env, policy);
-  const signingSecret = await resolveSigningSecret(env);
+  const needsSigning =
+    visibility === 'private' || isKeyInPrivatePrefix(key, policy.privatePrefixes);
+  const signingSecret = needsSigning ? await resolveSigningSecret(env) : undefined;
   const item = await toObjectItem(putResult, baseUrl, policy, signingSecret);
 
   let shortUrl: string | undefined;
@@ -715,7 +1038,6 @@ export async function handleListObjects(
   }
 
   const baseUrl = resolvePublicBaseUrl(request, env, policy);
-  const signingSecret = await resolveSigningSecret(env);
 
   // 页码分页模式：传入 page 时优先启用（全局按上传时间降序、精确总数与随机翻页）；
   // 若当前前缀超过单次扫描上限（20,000 对象），truncated=true 且返回 nextCursor 供游标续读后续对象。
@@ -730,15 +1052,17 @@ export async function handleListObjects(
       forceFresh,
     );
 
-    const filtered = objects.filter((obj) => {
-      if (actor.role === 'admin' && group === 'default' && obj.key.includes('/')) return false;
-      if (query) {
-        const orig = decodeMetadataValue(obj.customMetadata?.original_name) || '';
-        const hay = `${obj.key} ${orig} ${obj.customMetadata?.owner || ''}`.toLowerCase();
-        if (!hay.includes(query)) return false;
-      }
-      return true;
-    });
+    const needsFilter = Boolean(query) || (actor.role === 'admin' && group === 'default');
+    const filtered = needsFilter
+      ? objects.filter((obj) => {
+          if (actor.role === 'admin' && group === 'default' && obj.key.includes('/')) return false;
+          if (query) {
+            const hay = `${obj.key} ${obj.originalName || ''} ${obj.owner}`.toLowerCase();
+            if (!hay.includes(query)) return false;
+          }
+          return true;
+        })
+      : objects;
 
     const total = filtered.length;
     const totalPages = Math.max(1, Math.ceil(total / limit));
@@ -746,9 +1070,25 @@ export async function handleListObjects(
     const start = (page - 1) * limit;
     const pageSlice = filtered.slice(start, start + limit);
 
+    const needsSigning = pageSlice.some(
+      (obj) =>
+        obj.visibility === 'private' || isKeyInPrivatePrefix(obj.key, policy.privatePrefixes),
+    );
+    const signingSecret = needsSigning ? await resolveSigningSecret(env) : undefined;
+
     const items = await Promise.all(
       pageSlice.map((obj) => toObjectItem(obj, baseUrl, policy, signingSecret)),
     );
+
+    const wantSummary =
+      url.searchParams.get('summary') === '1' &&
+      !group &&
+      !rawPrefix &&
+      !query &&
+      !truncated;
+    const summary = wantSummary
+      ? summarizeListedObjects(objects, policy, actor, truncated)
+      : undefined;
 
     return jsonResponse(request, {
       ok: true,
@@ -762,6 +1102,7 @@ export async function handleListObjects(
       truncated,
       nextCursor: truncated ? scanNextCursor : null,
       count: items.length,
+      ...(summary ? { summary } : {}),
     });
   }
 
@@ -803,6 +1144,13 @@ export async function handleListObjects(
   // 列表按最新上传靠前，符合图床预览直觉
   collected.sort((a, b) => b.uploaded.getTime() - a.uploaded.getTime());
 
+  const needsSigning = collected.some(
+    (obj) =>
+      obj.customMetadata?.visibility === 'private' ||
+      isKeyInPrivatePrefix(obj.key, policy.privatePrefixes),
+  );
+  const signingSecret = needsSigning ? await resolveSigningSecret(env) : undefined;
+
   const items = await Promise.all(
     collected.map((obj) => toObjectItem(obj, baseUrl, policy, signingSecret)),
   );
@@ -839,7 +1187,10 @@ export async function handleGetObjectMeta(
   }
 
   const baseUrl = resolvePublicBaseUrl(request, env, policy);
-  const signingSecret = await resolveSigningSecret(env);
+  const needsSigning =
+    obj.customMetadata?.visibility === 'private' ||
+    isKeyInPrivatePrefix(key, policy.privatePrefixes);
+  const signingSecret = needsSigning ? await resolveSigningSecret(env) : undefined;
   const item = await toObjectItem(obj, baseUrl, policy, signingSecret);
 
   return jsonResponse(request, { ok: true, object: item });
@@ -875,18 +1226,21 @@ export async function handlePatchObject(
     return errorResponse(request, 400, 'Invalid JSON body');
   }
 
-  const existing = await env.BUCKET.get(key);
-  if (!existing) {
+  const headObj = await env.BUCKET.head(key);
+  if (!headObj) {
     return errorResponse(request, 404, 'Object not found');
   }
 
-  const nextMeta: Record<string, string> = { ...(existing.customMetadata ?? {}) };
-  if (body.visibility === 'public' || body.visibility === 'private') {
-    nextMeta.visibility = body.visibility;
-  }
-  if (typeof body.disabled === 'boolean') {
-    nextMeta.disabled = body.disabled ? '1' : '0';
-  }
+  const currentMeta = headObj.customMetadata ?? {};
+  const currentVisibility: ObjectVisibility =
+    currentMeta.visibility === 'private' ? 'private' : 'public';
+  const currentDisabled = currentMeta.disabled === '1';
+
+  const nextVisibility: ObjectVisibility =
+    body.visibility === 'public' || body.visibility === 'private'
+      ? body.visibility
+      : currentVisibility;
+  const nextDisabled = typeof body.disabled === 'boolean' ? body.disabled : currentDisabled;
 
   let targetKey = key;
   try {
@@ -918,6 +1272,37 @@ export async function handlePatchObject(
     return errorResponse(request, 403, 'Target path is outside allowed prefix');
   }
 
+  const baseUrl = resolvePublicBaseUrl(request, env, policy);
+
+  // 无任何实际变更时直接返回现有元数据，跳过整文件读取、重写与缓存失效
+  if (
+    targetKey === key &&
+    nextVisibility === currentVisibility &&
+    nextDisabled === currentDisabled
+  ) {
+    const needsSigning =
+      nextVisibility === 'private' || isKeyInPrivatePrefix(key, policy.privatePrefixes);
+    const signingSecret = needsSigning ? await resolveSigningSecret(env) : undefined;
+    const item = await toObjectItem(headObj, baseUrl, policy, signingSecret);
+    return jsonResponse(request, {
+      ok: true,
+      object: item,
+    });
+  }
+
+  const existing = await env.BUCKET.get(key);
+  if (!existing) {
+    return errorResponse(request, 404, 'Object not found');
+  }
+
+  const nextMeta: Record<string, string> = { ...(existing.customMetadata ?? {}) };
+  if (body.visibility === 'public' || body.visibility === 'private') {
+    nextMeta.visibility = body.visibility;
+  }
+  if (typeof body.disabled === 'boolean') {
+    nextMeta.disabled = body.disabled ? '1' : '0';
+  }
+
   const written = await env.BUCKET.put(targetKey, existing.body, {
     httpMetadata: existing.httpMetadata,
     customMetadata: nextMeta,
@@ -928,10 +1313,11 @@ export async function handlePatchObject(
     await purgeKeyCaches(request, policy, key);
   }
   await purgeKeyCaches(request, policy, targetKey);
-  invalidateStatsCache();
+  invalidateMediaCache();
 
-  const baseUrl = resolvePublicBaseUrl(request, env, policy);
-  const signingSecret = await resolveSigningSecret(env);
+  const needsSigning =
+    nextVisibility === 'private' || isKeyInPrivatePrefix(targetKey, policy.privatePrefixes);
+  const signingSecret = needsSigning ? await resolveSigningSecret(env) : undefined;
   const item = await toObjectItem(written, baseUrl, policy, signingSecret);
 
   return jsonResponse(request, {
@@ -961,7 +1347,7 @@ export async function handleDeleteObject(
 
   await env.BUCKET.delete(key);
   await purgeKeyCaches(request, policy, key);
-  invalidateStatsCache();
+  invalidateMediaCache();
 
   return jsonResponse(request, { ok: true, deleted: key });
 }
@@ -1001,8 +1387,11 @@ export async function handleBatchDelete(
 
   if (validKeys.length > 0) {
     await env.BUCKET.delete(validKeys);
-    await Promise.all(validKeys.map((k) => purgeKeyCaches(request, policy, k)));
-    invalidateStatsCache();
+    // 仅小批量删除尽力主动驱逐边缘缓存，大批量避免触发 Cache API 子请求风暴（读取端会强一致校验 R2 HEAD）
+    if (validKeys.length <= 10) {
+      await Promise.all(validKeys.map((k) => purgeKeyCaches(request, policy, k)));
+    }
+    invalidateMediaCache();
   }
 
   return jsonResponse(request, {

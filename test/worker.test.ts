@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { POLICY_KEY } from '../src/shared/constants.js';
 import { deriveSigningSecret, signObjectPath } from '../src/shared/signing.js';
 import type { WorkerEnv } from '../src/worker/env.js';
 import worker from '../src/worker/index.js';
 import { invalidatePolicyCache } from '../src/worker/policy.js';
-import { invalidateStatsCache } from '../src/worker/stats.js';
+import { invalidateMediaCache } from '../src/worker/stats.js';
 
 interface StoredEntry {
   key: string;
@@ -18,8 +19,7 @@ class FakeR2Bucket {
   public readonly store = new Map<string, StoredEntry>();
   private seq = 1;
 
-  private makeObj(entry: StoredEntry, slice?: Uint8Array): R2ObjectBody {
-    const bytes = slice ?? entry.data;
+  private makeMetaObj(entry: StoredEntry): R2Object {
     return {
       key: entry.key,
       version: '1',
@@ -32,6 +32,13 @@ class FakeR2Bucket {
       checksums: {} as R2Checksums,
       storageClass: 'Standard',
       writeHttpMetadata() {},
+    } as unknown as R2Object;
+  }
+
+  private makeObj(entry: StoredEntry, slice?: Uint8Array): R2ObjectBody {
+    const bytes = slice ?? entry.data;
+    return {
+      ...this.makeMetaObj(entry),
       body: new ReadableStream({
         start(controller) {
           controller.enqueue(bytes);
@@ -58,12 +65,17 @@ class FakeR2Bucket {
   }
 
   public getCalls = 0;
+  public headCalls = 0;
+  public putCalls = 0;
+  public listCalls = 0;
+  public readonly getKeys: string[] = [];
 
   async put(
     key: string,
     value: ReadableStream | ArrayBuffer | ArrayBufferView | string | null | Blob,
     options?: R2PutOptions,
   ): Promise<R2Object | null> {
+    this.putCalls++;
     const existing = this.store.get(key);
     const onlyIf = options?.onlyIf as { etagMatches?: string; etagDoesNotMatch?: string } | undefined;
     if (onlyIf) {
@@ -117,14 +129,28 @@ class FakeR2Bucket {
   }
 
   async head(key: string): Promise<R2Object | null> {
+    this.headCalls++;
     const entry = this.store.get(key);
     return entry ? this.makeObj(entry) : null;
   }
 
   async get(key: string, options?: R2GetOptions): Promise<R2ObjectBody | null> {
     this.getCalls++;
+    this.getKeys.push(key);
     const entry = this.store.get(key);
     if (!entry) return null;
+    const onlyIf = options?.onlyIf as { etagMatches?: string; etagDoesNotMatch?: string } | undefined;
+    if (onlyIf) {
+      if (onlyIf.etagMatches && entry.etag !== onlyIf.etagMatches) {
+        return this.makeMetaObj(entry) as unknown as R2ObjectBody;
+      }
+      if (
+        onlyIf.etagDoesNotMatch &&
+        (onlyIf.etagDoesNotMatch === '*' || entry.etag === onlyIf.etagDoesNotMatch)
+      ) {
+        return this.makeMetaObj(entry) as unknown as R2ObjectBody;
+      }
+    }
     const range = options?.range as { offset?: number; length?: number } | undefined;
     if (range && typeof range.offset === 'number' && typeof range.length === 'number') {
       const slice = entry.data.slice(range.offset, range.offset + range.length);
@@ -139,6 +165,7 @@ class FakeR2Bucket {
   }
 
   async list(options?: R2ListOptions): Promise<R2Objects> {
+    this.listCalls++;
     const prefix = options?.prefix ?? '';
     const limit = options?.limit ?? 1000;
     const keys = [...this.store.keys()].filter((k) => k.startsWith(prefix)).sort();
@@ -178,11 +205,15 @@ describe('worker end-to-end', () => {
       R2_BUCKET_NAME: 'cfbed-media',
     };
     invalidatePolicyCache();
-    invalidateStatsCache();
+    invalidateMediaCache();
   });
 
   afterEach(() => {
     globalThis.fetch = origFetch;
+    vi.restoreAllMocks();
+    if ('caches' in globalThis) {
+      delete (globalThis as { caches?: unknown }).caches;
+    }
   });
 
   it('uploads MP4 and GIF, serves MP4 with Range 206, and sandboxes SVG', async () => {
@@ -766,5 +797,712 @@ describe('worker end-to-end', () => {
     };
     expect(cont.items.map((x) => x.key)).toEqual(['bulk/20000.png']);
     expect(cont.nextCursor).toBeNull();
+  });
+
+  it('returns lightweight summary on /api/objects?page=1&summary=1 with strict collaborator isolation', async () => {
+    await call('/api/upload?key=blog/a.png', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'image/png' },
+      body: '123456',
+    });
+    await call('/api/upload?key=private/p.png', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'image/png' },
+      body: '1234',
+    });
+    await call('/api/upload?key=root.png', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'image/png' },
+      body: '12',
+    });
+
+    const createUser = await call('/api/users', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Dana', username: 'dana', quotaMb: 2 }),
+    });
+    const { token: danaToken } = (await createUser.json()) as { token: string };
+    await call('/api/upload?key=pic.png', {
+      method: 'POST',
+      headers: { ...authHeaders(danaToken), 'Content-Type': 'image/png' },
+      body: '12345678',
+    });
+
+    // 管理员无筛选 page=1&summary=1：返回全站轻量摘要（省略 totalLinks / byExtension / analytics）
+    const adminRes = await call('/api/objects?page=1&limit=10&summary=1', { headers: authHeaders() });
+    expect(adminRes.status).toBe(200);
+    const adminJson = (await adminRes.json()) as {
+      total: number;
+      summary?: {
+        totalObjects: number;
+        totalBytes: number;
+        groups: Array<{ name: string; count: number; isPrivate: boolean }>;
+        truncated: boolean;
+        totalLinks?: number;
+        byExtension?: unknown;
+        analytics?: unknown;
+      };
+    };
+    expect(adminJson.total).toBe(4);
+    expect(adminJson.summary).toBeDefined();
+    expect(adminJson.summary!.totalObjects).toBe(4);
+    expect(adminJson.summary!.totalBytes).toBe(6 + 4 + 2 + 8);
+    expect(adminJson.summary!.truncated).toBe(false);
+    expect(adminJson.summary!.totalLinks).toBeUndefined();
+    expect(adminJson.summary!.byExtension).toBeUndefined();
+    expect(adminJson.summary!.analytics).toBeUndefined();
+    const privGroup = adminJson.summary!.groups.find((g) => g.name === 'private');
+    expect(privGroup?.isPrivate).toBe(true);
+
+    // 传入 group / q 筛选时不返回 summary
+    const groupedJson = (await (
+      await call('/api/objects?page=1&group=blog&summary=1', { headers: authHeaders() })
+    ).json()) as { summary?: unknown };
+    expect(groupedJson.summary).toBeUndefined();
+
+    const searchJson = (await (
+      await call('/api/objects?page=1&q=root&summary=1', { headers: authHeaders() })
+    ).json()) as { summary?: unknown };
+    expect(searchJson.summary).toBeUndefined();
+
+    // 协作者请求 summary=1 时严格只汇总本人目录及个人配额
+    const memberRes = await call('/api/objects?page=1&limit=10&summary=1', {
+      headers: authHeaders(danaToken),
+    });
+    expect(memberRes.status).toBe(200);
+    const memberJson = (await memberRes.json()) as {
+      summary?: {
+        totalObjects: number;
+        totalBytes: number;
+        memberQuotaBytes?: number;
+        quotaBytes: number;
+        groups: Array<{ name: string; count: number }>;
+      };
+    };
+    expect(memberJson.summary).toBeDefined();
+    expect(memberJson.summary!.totalObjects).toBe(1);
+    expect(memberJson.summary!.totalBytes).toBe(8);
+    expect(memberJson.summary!.memberQuotaBytes).toBe(2 * 1024 * 1024);
+    expect(memberJson.summary!.quotaBytes).toBe(2 * 1024 * 1024);
+    expect(memberJson.summary!.groups.map((g) => g.name)).toEqual(['u/dana']);
+  });
+
+  it('keeps gallery list cache warm across short-link mutations and uses conditional put for short links', async () => {
+    await call('/api/upload?key=blog/a.png', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'image/png' },
+      body: 'img-a',
+    });
+
+    // 首次列举写入媒体列表缓存
+    const listsBefore = bucket.listCalls;
+    expect((await call('/api/objects?page=1', { headers: authHeaders() })).status).toBe(200);
+    expect(bucket.listCalls).toBe(listsBefore + 1);
+
+    // 创建与删除短链使用条件写入（0 次 head），且不使媒体列表缓存失效
+    const headsBeforeCreate = bucket.headCalls;
+    const createLink = await call('/api/links', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: 'https://example.com/a', slug: 'keep-cache' }),
+    });
+    expect(createLink.status).toBe(201);
+    expect(bucket.headCalls).toBe(headsBeforeCreate);
+
+    // 同名短链并发/重复创建通过 R2 onlyIf 条件写入防重返回 409（0 次 head）
+    const dupLink = await call('/api/links', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: 'https://example.com/b', slug: 'keep-cache' }),
+    });
+    expect(dupLink.status).toBe(409);
+    expect(bucket.headCalls).toBe(headsBeforeCreate);
+
+    const [c1, c2] = await Promise.all([
+      call('/api/links', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'https://example.com/c1', slug: 'race-slug' }),
+      }),
+      call('/api/links', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'https://example.com/c2', slug: 'race-slug' }),
+      }),
+    ]);
+    expect([c1.status, c2.status].sort()).toEqual([201, 409]);
+
+    // 此时再次拉取图库列表应命中媒体缓存（不触发 R2 list）
+    const listsAfterLinks = bucket.listCalls;
+    expect((await call('/api/objects?page=1', { headers: authHeaders() })).status).toBe(200);
+    expect(bucket.listCalls).toBe(listsAfterLinks);
+
+    // 删除短链同样不使媒体列表缓存失效
+    expect((await call('/api/links/keep-cache', { method: 'DELETE', headers: authHeaders() })).status).toBe(200);
+    expect((await call('/api/objects?page=1', { headers: authHeaders() })).status).toBe(200);
+    expect(bucket.listCalls).toBe(listsAfterLinks);
+
+    // 上传新对象后应正常失效媒体列表缓存
+    await call('/api/upload?key=blog/b.png', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'image/png' },
+      body: 'img-b',
+    });
+    expect((await call('/api/objects?page=1', { headers: authHeaders() })).status).toBe(200);
+    expect(bucket.listCalls).toBe(listsAfterLinks + 1);
+  });
+
+  it('skips signing-secret derivation for unsigned public requests and merges HEAD->GET on cache MISS/non-cached GET', async () => {
+    await call('/api/upload?key=blog/pub.png', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'image/png' },
+      body: 'public-bytes',
+    });
+
+    // 构造模拟 Edge Cache（与真实 Cache API 一致：put 时消费并缓冲正文，match 时返回独立 Response）
+    const cacheStore = new Map<string, { status: number; headers: Headers; body: ArrayBuffer }>();
+    let cacheMatchCalls = 0;
+    let cachePutCalls = 0;
+    let cacheDeleteCalls = 0;
+    (globalThis as { caches?: unknown }).caches = {
+      default: {
+        async match(req: Request) {
+          cacheMatchCalls++;
+          const hit = cacheStore.get(req.url);
+          return hit
+            ? new Response(hit.body.slice(0), {
+                status: hit.status,
+                headers: new Headers(hit.headers),
+              })
+            : undefined;
+        },
+        async put(req: Request, res: Response) {
+          cachePutCalls++;
+          const body = await res.arrayBuffer();
+          cacheStore.set(req.url, {
+            status: res.status,
+            headers: new Headers(res.headers),
+            body,
+          });
+        },
+        async delete(req: Request) {
+          cacheDeleteCalls++;
+          return cacheStore.delete(req.url);
+        },
+      },
+    };
+
+    const signSpy = vi.spyOn(crypto.subtle, 'sign');
+    const importSpy = vi.spyOn(crypto.subtle, 'importKey');
+
+    // 1. 纯公开页列表不派生签名密钥
+    const listRes = await call('/api/objects?page=1', { headers: authHeaders() });
+    expect(listRes.status).toBe(200);
+    expect(signSpy).not.toHaveBeenCalled();
+    expect(importSpy).not.toHaveBeenCalled();
+
+    // 2. 无签名公开 GET：即使不配置 SIGNING_SECRET/VAULT_KEY/ADMIN_TOKEN 也能正常返回，
+    // 且 Cache MISS 只做 1 次对象 get（0 次 head），并写入 Edge Cache
+    const publicEnv: WorkerEnv = { BUCKET: bucket as unknown as R2Bucket };
+    const headsBefore = bucket.headCalls;
+    const getsBefore = bucket.getCalls;
+    const missRes = await worker.fetch(new Request('https://img.example.com/blog/pub.png'), publicEnv);
+    expect(missRes.status).toBe(200);
+    expect(await missRes.text()).toBe('public-bytes');
+    expect(signSpy).not.toHaveBeenCalled();
+    expect(importSpy).not.toHaveBeenCalled();
+    expect(bucket.headCalls).toBe(headsBefore);
+    // 仅 policy + object 两次 get（对象本身 1 次 get、0 次 head）
+    expect(bucket.getCalls - getsBefore).toBe(2);
+    expect(cacheMatchCalls).toBe(1);
+    expect(cachePutCalls).toBe(1);
+
+    // 3. Cache HIT：只做 1 次 R2 head 强一致校验，0 次对象 get
+    const headsBeforeHit = bucket.headCalls;
+    const getsBeforeHit = bucket.getCalls;
+    const hitRes = await worker.fetch(new Request('https://img.example.com/blog/pub.png'), publicEnv);
+    expect(hitRes.status).toBe(200);
+    expect(await hitRes.text()).toBe('public-bytes');
+    expect(bucket.headCalls).toBe(headsBeforeHit + 1);
+    // 仅 policy 1 次 get，对象本体 0 次 get
+    expect(bucket.getCalls - getsBeforeHit).toBe(1);
+
+    // 4. 批删超过 10 个对象时不触发逐对象 cache.delete 风暴，且已缓存对象立即 404
+    const bulkKeys = ['blog/pub.png'];
+    for (let i = 0; i < 11; i++) {
+      const k = `blog/bulk-${i}.png`;
+      await call(`/api/upload?key=${encodeURIComponent(k)}`, {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'image/png' },
+        body: `d-${i}`,
+      });
+      bulkKeys.push(k);
+    }
+    const delCacheBefore = cacheDeleteCalls;
+    const batchDel = await call('/api/objects/batch-delete', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keys: bulkKeys }),
+    });
+    expect(batchDel.status).toBe(200);
+    expect(cacheDeleteCalls).toBe(delCacheBefore);
+    // 虽未驱逐 Edge Cache，但命中缓存前强一致校验 R2 HEAD，立即 404
+    expect((await worker.fetch(new Request('https://img.example.com/blog/pub.png'), publicEnv)).status).toBe(404);
+  });
+
+  it('handles weak/multi/wildcard If-None-Match 304, signed 304 no-store, If-Range fallback 200, and cacheMaxAge=0', async () => {
+    const payload = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80]);
+    const upRes = await call('/api/upload?key=blog/range.bin', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/octet-stream' },
+      body: payload,
+    });
+    const upJson = (await upRes.json()) as { object: { etag: string } };
+    const etag = upJson.object.etag; // e.g. "etag-1"
+
+    // 弱 ETag、逗号分隔多 ETag、通配符 * 均返回 304 且不读正文
+    const getsBefore304 = bucket.getCalls;
+    const weak304 = await call('/blog/range.bin', { headers: { 'If-None-Match': `W/${etag}` } });
+    expect(weak304.status).toBe(304);
+    expect(weak304.headers.get('Cache-Control')).toContain('public');
+
+    const multi304 = await call('/blog/range.bin', {
+      headers: { 'If-None-Match': `"other-1", W/${etag}, "other-2"` },
+    });
+    expect(multi304.status).toBe(304);
+
+    const star304 = await call('/blog/range.bin', { headers: { 'If-None-Match': '*' } });
+    expect(star304.status).toBe(304);
+    // 3 次请求只读了 3 次 policy，0 次对象正文 get
+    expect(bucket.getKeys.slice(getsBefore304).every((k) => k === POLICY_KEY)).toBe(true);
+
+    // 签名外链即使命中 304，Cache-Control 也必须是 private, no-store
+    const signRes = await call('/api/sign', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: 'blog/range.bin', ttl: '1h' }),
+    });
+    const signedUrl = new URL(((await signRes.json()) as { url: string }).url);
+    const signed304 = await call(`${signedUrl.pathname}${signedUrl.search}`, {
+      headers: { 'If-None-Match': etag },
+    });
+    expect(signed304.status).toBe(304);
+    expect(signed304.headers.get('Cache-Control')).toBe('private, no-store');
+
+    // Range + 匹配强 If-Range -> 206；不匹配 If-Range 或弱 If-Range -> 200 完整正文
+    const r206 = await call('/blog/range.bin', {
+      headers: { Range: 'bytes=1-3', 'If-Range': etag },
+    });
+    expect(r206.status).toBe(206);
+    expect([...new Uint8Array(await r206.arrayBuffer())]).toEqual([20, 30, 40]);
+
+    const rMismatch = await call('/blog/range.bin', {
+      headers: { Range: 'bytes=1-3', 'If-Range': '"stale-etag"' },
+    });
+    expect(rMismatch.status).toBe(200);
+    expect([...new Uint8Array(await rMismatch.arrayBuffer())]).toEqual([...payload]);
+
+    const rWeak = await call('/blog/range.bin', {
+      headers: { Range: 'bytes=1-3', 'If-Range': `W/${etag}` },
+    });
+    expect(rWeak.status).toBe(200);
+    expect((await rWeak.arrayBuffer()).byteLength).toBe(payload.byteLength);
+
+    // cacheMaxAge = 0 时不走 Edge Cache，且普通 GET 直接单次 R2 get（0 次 head）
+    await call('/api/policy', {
+      method: 'PUT',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cacheMaxAge: 0 }),
+    });
+    let cacheMatchCalls = 0;
+    let cachePutCalls = 0;
+    (globalThis as { caches?: unknown }).caches = {
+      default: {
+        async match() {
+          cacheMatchCalls++;
+          return undefined;
+        },
+        async put() {
+          cachePutCalls++;
+        },
+        async delete() {
+          return false;
+        },
+      },
+    };
+    const headsBeforeZero = bucket.headCalls;
+    const zeroRes = await call('/blog/range.bin');
+    expect(zeroRes.status).toBe(200);
+    expect(zeroRes.headers.get('Cache-Control')).toBe('public, max-age=0');
+    expect(cacheMatchCalls).toBe(0);
+    expect(cachePutCalls).toBe(0);
+    expect(bucket.headCalls).toBe(headsBeforeZero);
+  });
+
+  it('skips rewriting object on no-op PATCH', async () => {
+    const up = (await (
+      await call('/api/upload?key=blog/static.png', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'image/png' },
+        body: 'unchanged-bytes',
+      })
+    ).json()) as { object: { etag: string } };
+
+    const getsBefore = bucket.getCalls;
+    const putsBefore = bucket.putCalls;
+    const patchRes = await call('/api/objects/blog/static.png', {
+      method: 'PATCH',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ visibility: 'public', disabled: false, moveToGroup: 'blog' }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patched = (await patchRes.json()) as { object: { etag: string } };
+    expect(patched.object.etag).toBe(up.object.etag);
+    // 除 loadPolicy 外，未对对象执行 get 或 put
+    expect(bucket.getKeys.slice(getsBefore)).toEqual([POLICY_KEY]);
+    expect(bucket.putCalls).toBe(putsBefore);
+  });
+
+  it('skips loading _cfbed/policy.json on /api/auth/cli/poll, unconfigured /api/health, and external /s/<slug> redirects', async () => {
+    // 1. 无 GitHub OAuth 配置时 /api/health 跳过 loadPolicy
+    const idx1 = bucket.getKeys.length;
+    const healthRes = await call('/api/health');
+    expect(healthRes.status).toBe(200);
+    const healthJson = (await healthRes.json()) as { githubOAuth: boolean; githubOAuthConfigured: boolean };
+    expect(healthJson.githubOAuth).toBe(false);
+    expect(healthJson.githubOAuthConfigured).toBe(false);
+    expect(bucket.getKeys.slice(idx1)).not.toContain(POLICY_KEY);
+
+    // 2. /api/auth/cli/poll 跳过 loadPolicy
+    const started = (await (await call('/api/auth/cli/start', { method: 'POST' })).json()) as {
+      code: string;
+      secret: string;
+    };
+    const idx2 = bucket.getKeys.length;
+    const pollRes = await call('/api/auth/cli/poll', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: started.code, secret: started.secret }),
+    });
+    expect(pollRes.status).toBe(200);
+    expect(bucket.getKeys.slice(idx2)).not.toContain(POLICY_KEY);
+
+    // 3. 外部 URL 短链 /s/<slug> 直接 302 跳转，不读 _cfbed/policy.json
+    await call('/api/links', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: 'https://example.org/landing', slug: 'ext1' }),
+    });
+    const idx3 = bucket.getKeys.length;
+    const extRes = await call('/s/ext1');
+    expect(extRes.status).toBe(302);
+    expect(extRes.headers.get('Location')).toBe('https://example.org/landing');
+    expect(bucket.getKeys.slice(idx3)).not.toContain(POLICY_KEY);
+
+    // 4. 图片短链仍正常延迟加载策略并代理输出
+    await call('/api/upload?key=blog/photo.png', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'image/png' },
+      body: 'img-body',
+    });
+    await call('/api/links', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: 'blog/photo.png', slug: 'img1' }),
+    });
+    const imgShort = await call('/s/img1');
+    expect(imgShort.status).toBe(200);
+    expect(await imgShort.text()).toBe('img-body');
+  });
+
+  it('early-stops collaborator prefix byte scan and link count scan once soft quota is exceeded', async () => {
+    await call('/api/policy', {
+      method: 'PUT',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ memberQuotaMb: 1, memberMaxLinks: 2 }),
+    });
+    const createUser = await call('/api/users', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Charlie', username: 'charlie' }),
+    });
+    const { token: charlieToken, user: charlie } = (await createUser.json()) as {
+      token: string;
+      user: { id: string; allowedPrefix: string };
+    };
+
+    // 在 u/charlie/ 下写入 2,500 个 2 KB 文件（总计 5 MB，跨越 3 页 R2 list，第 1 页即超过 1 MB 限额）
+    const chunk2k = new Uint8Array(2048);
+    const now = Date.now();
+    for (let i = 0; i < 2500; i++) {
+      const k = `${charlie.allowedPrefix}f-${String(i).padStart(4, '0')}.png`;
+      bucket.store.set(k, {
+        key: k,
+        data: chunk2k,
+        etag: `ce-${i}`,
+        uploaded: new Date(now + i),
+        httpMetadata: { contentType: 'image/png' },
+        customMetadata: { visibility: 'public', disabled: '0', owner: 'u:charlie' },
+      });
+    }
+
+    const listsBeforeUpload = bucket.listCalls;
+    const upRes = await call('/api/upload?filename=over.png&flat=1', {
+      method: 'POST',
+      headers: {
+        ...authHeaders(charlieToken),
+        'Content-Type': 'image/png',
+        'Content-Length': '1024',
+      },
+      body: new Uint8Array(1024),
+    });
+    expect(upRes.status).toBe(413);
+    // 仅扫描第 1 页就触发早停（1 次 list 而非 3 次）
+    expect(bucket.listCalls - listsBeforeUpload).toBe(1);
+
+    // 写入 1,500 条短链记录（第 1 页内就包含 >= 2 条属于 charlie 的短链）
+    const linkPayload = new TextEncoder().encode('{}');
+    for (let i = 0; i < 1500; i++) {
+      const k = `_cfbed/links/l-${String(i).padStart(4, '0')}.json`;
+      bucket.store.set(k, {
+        key: k,
+        data: linkPayload,
+        etag: `le-${i}`,
+        uploaded: new Date(now + i),
+        httpMetadata: { contentType: 'application/json' },
+        customMetadata: {
+          owner: i < 5 ? 'u:charlie' : 'admin',
+          owner_id: i < 5 ? charlie.id : 'admin',
+        },
+      });
+    }
+
+    const listsBeforeLink = bucket.listCalls;
+    const linkRes = await call('/api/links', {
+      method: 'POST',
+      headers: { ...authHeaders(charlieToken), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: 'https://example.com/early' }),
+    });
+    expect(linkRes.status).toBe(429);
+    // 第 1 页达到 maxLinks=2 即早停（1 次 list 而非 2 次）
+    expect(bucket.listCalls - listsBeforeLink).toBe(1);
+  });
+
+  it('prevents concurrent stale stats scan from backfilling statsCache after invalidation', async () => {
+    await call('/api/upload?key=blog/init.png', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'image/png' },
+      body: 'init',
+    });
+
+    // 在首次 /api/stats 扫描中途挂起，并在此期间并发创建短链（触发 invalidateStatsCache -> statsEpoch++）
+    const origList = bucket.list.bind(bucket);
+    let releaseScan!: () => void;
+    let scanEntered!: () => void;
+    const scanEnteredPromise = new Promise<void>((resolve) => {
+      scanEntered = resolve;
+    });
+    const gatePromise = new Promise<void>((resolve) => {
+      releaseScan = resolve;
+    });
+    let intercepted = false;
+    bucket.list = async (options?: R2ListOptions) => {
+      const result = await origList(options);
+      if (!intercepted && !options?.prefix) {
+        intercepted = true;
+        scanEntered();
+        await gatePromise;
+      }
+      return result;
+    };
+
+    const staleStatsReq = call('/api/stats', { headers: authHeaders() });
+    await scanEnteredPromise;
+
+    // 扫描进行中创建一条新短链，使 statsEpoch 递增
+    const linkCreate = await call('/api/links', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: 'https://example.com/epoch', slug: 'epoch1' }),
+    });
+    expect(linkCreate.status).toBe(201);
+
+    releaseScan();
+    const staleRes = await staleStatsReq;
+    expect(staleRes.status).toBe(200);
+    const staleJson = (await staleRes.json()) as { stats: { totalLinks: number } };
+    expect(staleJson.stats.totalLinks).toBe(0);
+
+    // 后续普通 /api/stats（不带 ?fresh=1）必须不会命中被旧扫描污染的缓存，应返回最新 totalLinks=1
+    bucket.list = origList;
+    const freshRes = await call('/api/stats', { headers: authHeaders() });
+    expect(freshRes.status).toBe(200);
+    const freshJson = (await freshRes.json()) as { stats: { totalLinks: number } };
+    expect(freshJson.stats.totalLinks).toBe(1);
+  });
+
+  it('routes custom /_ui/ shortLinkPrefix before ASSETS fallback while keeping /s/ fast path', async () => {
+    const polRes = await call('/api/policy', {
+      method: 'PUT',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shortLinkPrefix: '/_ui/' }),
+    });
+    expect(polRes.status).toBe(200);
+
+    await call('/api/links', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: 'https://example.com/custom-ui-prefix', slug: 'go1' }),
+    });
+
+    const customRes = await call('/_ui/go1');
+    expect(customRes.status).toBe(302);
+    expect(customRes.headers.get('Location')).toBe('https://example.com/custom-ui-prefix');
+
+    // 默认保留路径 /s/<slug> 仍走免策略快速跳转
+    const idx = bucket.getKeys.length;
+    const defaultRes = await call('/s/go1');
+    expect(defaultRes.status).toBe(302);
+    expect(defaultRes.headers.get('Location')).toBe('https://example.com/custom-ui-prefix');
+    expect(bucket.getKeys.slice(idx)).not.toContain(POLICY_KEY);
+  });
+
+  it('evaluates If-None-Match before Range (304 for GET/HEAD/out-of-range) and protects Range/If-Range against concurrent overwrite', async () => {
+    const v1 = new TextEncoder().encode('0123456789');
+    const up1 = (await (
+      await call('/api/upload?key=blog/ver.bin', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/octet-stream' },
+        body: v1,
+      })
+    ).json()) as { object: { etag: string } };
+    const etagV1 = up1.object.etag;
+
+    // 1. Range + 匹配 If-None-Match（含弱 ETag、HEAD+Range、越界 Range + *）均应先返回 304（RFC 9110 §14.2）
+    const getsBefore304 = bucket.getCalls;
+    const getRangeInm = await call('/blog/ver.bin', {
+      headers: { Range: 'bytes=0-3', 'If-None-Match': `W/${etagV1}` },
+    });
+    expect(getRangeInm.status).toBe(304);
+
+    const headRangeInm = await call('/blog/ver.bin', {
+      method: 'HEAD',
+      headers: { Range: 'bytes=0-3', 'If-None-Match': etagV1 },
+    });
+    expect(headRangeInm.status).toBe(304);
+
+    const oobRangeStar = await call('/blog/ver.bin', {
+      headers: { Range: 'bytes=9999-10000', 'If-None-Match': '*' },
+    });
+    expect(oobRangeStar.status).toBe(304);
+    expect(bucket.getKeys.slice(getsBefore304).every((k) => k === POLICY_KEY)).toBe(true);
+
+    // 2. HEAD→GET 期间同名覆盖：If-Range 原匹配 v1，但条件 GET 检测到版本已变为 v2，应回退返回完整 v2（200）而非跨版本 206
+    const origHead = bucket.head.bind(bucket);
+    let swapped = false;
+    bucket.head = async (key: string) => {
+      const res = await origHead(key);
+      if (!swapped && key === 'blog/ver.bin') {
+        swapped = true;
+        await bucket.put('blog/ver.bin', 'ABCDEFGHIJKLMNOP', {
+          httpMetadata: { contentType: 'application/octet-stream' },
+          customMetadata: { visibility: 'public', disabled: '0', owner: 'admin' },
+        });
+      }
+      return res;
+    };
+
+    const raceRes = await call('/blog/ver.bin', {
+      headers: { Range: 'bytes=2-5', 'If-Range': etagV1 },
+    });
+    expect(raceRes.status).toBe(200);
+    expect(await raceRes.text()).toBe('ABCDEFGHIJKLMNOP');
+    expect(raceRes.headers.get('ETag')).not.toBe(etagV1);
+
+    // 3. HEAD→GET 期间同名覆盖为 disabled=1：重新读取后必须校验最新权限并返回 403
+    const v2Head = await origHead('blog/ver.bin');
+    const etagV2 = v2Head!.httpEtag;
+    let disabledSwap = false;
+    bucket.head = async (key: string) => {
+      const res = await origHead(key);
+      if (!disabledSwap && key === 'blog/ver.bin') {
+        disabledSwap = true;
+        await bucket.put('blog/ver.bin', 'DISABLED_NEW_BODY', {
+          httpMetadata: { contentType: 'application/octet-stream' },
+          customMetadata: { visibility: 'public', disabled: '1', owner: 'admin' },
+        });
+      }
+      return res;
+    };
+
+    const disabledRaceRes = await call('/blog/ver.bin', {
+      headers: { Range: 'bytes=0-4', 'If-Range': etagV2 },
+    });
+    expect(disabledRaceRes.status).toBe(403);
+    bucket.head = origHead;
+  });
+
+  it('refreshes Cache-Control max-age on Edge Cache HIT after lowering positive policy.cacheMaxAge', async () => {
+    await call('/api/upload?key=blog/ttl.png', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'image/png' },
+      body: 'ttl-body',
+    });
+
+    const cacheStore = new Map<string, { status: number; headers: Headers; body: ArrayBuffer }>();
+    (globalThis as { caches?: unknown }).caches = {
+      default: {
+        async match(req: Request) {
+          const hit = cacheStore.get(req.url);
+          if (!hit) return undefined;
+          const headers = new Headers(hit.headers);
+          headers.set('Age', '42');
+          return new Response(hit.body.slice(0), { status: hit.status, headers });
+        },
+        async put(req: Request, res: Response) {
+          const body = await res.arrayBuffer();
+          cacheStore.set(req.url, { status: res.status, headers: new Headers(res.headers), body });
+        },
+        async delete(req: Request) {
+          return cacheStore.delete(req.url);
+        },
+      },
+    };
+
+    // 首次请求以默认 cacheMaxAge=2592000 写入 Edge Cache
+    const first = await call('/blog/ttl.png');
+    expect(first.status).toBe(200);
+    expect(first.headers.get('Cache-Control')).toBe('public, max-age=2592000');
+
+    // 将 cacheMaxAge 下调为 60 秒
+    expect(
+      (
+        await call('/api/policy', {
+          method: 'PUT',
+          headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ cacheMaxAge: 60 }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 路径 1 Edge Cache HIT：0 次对象 get，保留 Age 头并下发最新 max-age=60
+    const getsBeforeHit1 = bucket.getCalls;
+    const hit1 = await call('/blog/ttl.png');
+    expect(hit1.status).toBe(200);
+    expect(await hit1.text()).toBe('ttl-body');
+    expect(hit1.headers.get('Cache-Control')).toBe('public, max-age=60');
+    expect(hit1.headers.get('Age')).toBe('42');
+    expect(bucket.getKeys.slice(getsBeforeHit1)).toEqual([POLICY_KEY]);
+
+    // 路径 3（带未匹配 If-None-Match 的公开 GET）Edge Cache HIT：同样保留 Age 并下发 max-age=60
+    const getsBeforeHit3 = bucket.getCalls;
+    const hit3 = await call('/blog/ttl.png', {
+      headers: { 'If-None-Match': '"non-matching-etag"' },
+    });
+    expect(hit3.status).toBe(200);
+    expect(await hit3.text()).toBe('ttl-body');
+    expect(hit3.headers.get('Cache-Control')).toBe('public, max-age=60');
+    expect(hit3.headers.get('Age')).toBe('42');
+    expect(bucket.getKeys.slice(getsBeforeHit3)).toEqual([POLICY_KEY]);
   });
 });

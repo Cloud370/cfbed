@@ -34,7 +34,7 @@ import {
   handleUpload,
 } from './objects.js';
 import { loadPolicy, savePolicy } from './policy.js';
-import { computeBucketStats, invalidateStatsCache } from './stats.js';
+import { computeBucketStats, invalidateMediaCache } from './stats.js';
 import {
   handleCreateUser,
   handleDeleteUser,
@@ -84,8 +84,8 @@ async function handleApi(
   const pathname = url.pathname;
 
   if (pathname === '/api/health' && request.method === 'GET') {
-    const policy = await loadPolicy(env.BUCKET);
     const githubConfigured = isGithubOAuthConfigured(env);
+    const githubOAuth = githubConfigured ? (await loadPolicy(env.BUCKET)).githubLoginEnabled : false;
     return jsonResponse(request, {
       ok: true,
       service: SERVICE_NAME,
@@ -93,14 +93,19 @@ async function handleApi(
       account: env.ACCOUNT_NAME || 'default',
       configured: Boolean(env.ADMIN_TOKEN?.trim()),
       githubOAuthConfigured: githubConfigured,
-      githubOAuth: githubConfigured && policy.githubLoginEnabled,
+      githubOAuth,
       timestamp: new Date().toISOString(),
     });
   }
 
+  // 不依赖策略的高频公开轮询路由，直接跳过 loadPolicy 省去 1 次 R2 读取
+  if (pathname === '/api/auth/cli/poll' && request.method === 'POST') {
+    return handleCliAuthPoll(request, env);
+  }
+
   const policy = await loadPolicy(env.BUCKET);
 
-  // 公开认证路由：GitHub OAuth 与跨网络终端 Device Login（start / poll）
+  // 公开认证路由：GitHub OAuth 与跨网络终端 Device Login（start）
   if (pathname === '/api/auth/github/start' && request.method === 'GET') {
     return handleGithubOAuthStart(request, env, policy);
   }
@@ -109,9 +114,6 @@ async function handleApi(
   }
   if (pathname === '/api/auth/cli/start' && request.method === 'POST') {
     return handleCliAuthStart(request, env, policy, ctx);
-  }
-  if (pathname === '/api/auth/cli/poll' && request.method === 'POST') {
-    return handleCliAuthPoll(request, env);
   }
 
   const auth = await authenticateRequest(request, env, policy);
@@ -221,7 +223,7 @@ async function handleApi(
         const latest = await loadPolicy(env.BUCKET, true);
         const updated = sanitizePolicyPatch(latest, patch);
         await savePolicy(env.BUCKET, updated);
-        invalidateStatsCache();
+        invalidateMediaCache();
         return jsonResponse(request, { ok: true, policy: publicPolicyView(updated) });
       } catch (err) {
         return errorResponse(request, 400, (err as Error).message);
@@ -283,10 +285,21 @@ export default {
       return Response.redirect(new URL('/', url.origin).toString(), 302);
     }
 
-    // 3. 短链映射（默认 /s/<slug>，同时兼容策略中自定义的 shortLinkPrefix）
+    // 3. 默认保留短链路径 /s/<slug>（外部 URL 短链直接跳转免读策略，仅图片短链延后加载策略）
+    if (pathname.startsWith('/s/') && pathname.length > 3) {
+      let slug: string;
+      try {
+        slug = decodeURIComponent(pathname.slice(3));
+      } catch {
+        return new Response('Bad Request', { status: 400 });
+      }
+      return handleResolveShortLink(request, env, ctx, slug);
+    }
+
+    // 4. 自定义短链前缀（如策略配置了非 /s/ 前缀）
     const policy = await loadPolicy(env.BUCKET);
     const shortPrefix = policy.shortLinkPrefix || '/s/';
-    if (pathname.startsWith(shortPrefix) && pathname.length > shortPrefix.length) {
+    if (shortPrefix !== '/s/' && pathname.startsWith(shortPrefix) && pathname.length > shortPrefix.length) {
       let slug: string;
       try {
         slug = decodeURIComponent(pathname.slice(shortPrefix.length));
@@ -295,17 +308,8 @@ export default {
       }
       return handleResolveShortLink(request, env, ctx, slug, policy);
     }
-    if (shortPrefix !== '/s/' && pathname.startsWith('/s/') && pathname.length > 3) {
-      let slug: string;
-      try {
-        slug = decodeURIComponent(pathname.slice(3));
-      } catch {
-        return new Response('Bad Request', { status: 400 });
-      }
-      return handleResolveShortLink(request, env, ctx, slug, policy);
-    }
 
-    // 4. 若在测试或无静态资产优先拦截环境下访问根路径，回退到 ASSETS（线上由 Cloudflare Static Assets 免费直出，0 Worker 消耗）
+    // 5. 若在测试或无静态资产优先拦截环境下访问根路径，回退到 ASSETS（线上由 Cloudflare Static Assets 免费直出，0 Worker 消耗）
     if (pathname === '/' || pathname === '/index.html' || pathname === '/api.md' || pathname.startsWith('/_ui/')) {
       if (env.ASSETS) {
         return env.ASSETS.fetch(request);
@@ -313,7 +317,7 @@ export default {
       return new Response('Not Found', { status: 404 });
     }
 
-    // 5. 图片/文件外链分发（GET / HEAD /<key>）
+    // 6. 图片/文件外链分发（GET / HEAD /<key>）
     let key: string;
     try {
       key = decodePathParam(pathname.slice(1));

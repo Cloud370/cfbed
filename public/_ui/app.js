@@ -7,6 +7,10 @@ const viewModeKey = 'cfbed-gallery-view';
 const pageSizeKey = 'cfbed-page-size';
 const pageSizeOptions = [12, 24, 48, 100];
 let session, view, stats, group = '';
+let statsDirty = false;
+let currentLinks = [], linksMaxCount = null, linksTotalCount = null;
+let linksLoading = false, linksLoaded = false, linksRequestVersion = 0;
+let currentUsers = [], usersLoading = false, usersLoaded = false;
 let galleryView = 'grid';
 let pageSize = 24;
 let galleryMode = 'page';
@@ -324,12 +328,17 @@ function setAvatar(host, name, avatarUrl) {
 }
 
 // Session-bound requests are cancelled on logout, including pending searches.
-async function api(path, method = 'GET', data, account = session) {
+async function api(path, method = 'GET', data, account = session, extraHeaders = null) {
   const headers = { Authorization: 'Bearer ' + account.token };
   let body = data;
-  if (data && !(data instanceof FormData)) {
+  if (data instanceof Blob) {
+    headers['Content-Type'] = data.type || 'application/octet-stream';
+  } else if (data && !(data instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(data);
+  }
+  if (extraHeaders) {
+    Object.assign(headers, extraHeaders);
   }
   const { signal } = account.controller;
   let res;
@@ -400,6 +409,16 @@ function hasNextPage() {
 function resetSession() {
   session?.controller.abort();
   session = stats = view = null;
+  statsDirty = false;
+  currentLinks = [];
+  linksMaxCount = null;
+  linksTotalCount = null;
+  linksLoading = false;
+  linksLoaded = false;
+  linksRequestVersion++;
+  currentUsers = [];
+  usersLoading = false;
+  usersLoaded = false;
   group = '';
   resetGalleryPaging(1);
   currentItems = [];
@@ -530,8 +549,7 @@ async function connect(account) {
     a.hidden = page === 'settings' ? role !== 'admin' :
       page === 'links' ? !linksAllowed() : false;
   }
-  route();
-  if (view !== 'stats') run(() => loadStats());
+  route({ initial: true });
   if (pendingCliCode) showCliApproveModal(pendingCliCode);
 }
 submit($('login'), async () => {
@@ -565,7 +583,7 @@ function syncGalleryHash(targetGroup, targetPage, push = false) {
   }
   activeHash = location.hash;
 }
-function route() {
+function route({ initial = false } = {}) {
   if (!session) return;
   drawer();
   if ($('modal').open && $('modal').classList.contains('detail')) $('modal').close();
@@ -578,6 +596,8 @@ function route() {
   activeHash = location.hash;
   clearTimeout(searchTimer);
   listVersion++;
+  linksRequestVersion++;
+  linksLoading = false;
   view = active.dataset.view;
   for (const a of nav) {
     $(a.dataset.view).hidden = a !== active;
@@ -593,7 +613,15 @@ function route() {
   $('workspace').scrollTop = 0;
   $('new-link').hidden = true;
   renderGroups();
+  if (initial && view === 'gallery' && !group) {
+    // 默认无筛选图库首屏直接附带 summary=1，一次扫桶同时填充图库和左侧分组/容量条
+    run(() => loadGallery({ summary: true, fallbackStats: true }));
+    return;
+  }
   run(() => loadView());
+  if (initial && view !== 'stats') {
+    run(() => loadStats());
+  }
 }
 function loadView(fresh = false) {
   if (view === 'gallery') {
@@ -631,12 +659,22 @@ document.querySelector('nav').addEventListener('click', event => {
   if (a?.dataset.view === 'gallery' && location.hash !== '#/gallery') return;
   if (a?.hash === location.hash) route();
 });
-$('refresh').addEventListener('click', () => run(() => Promise.all([
-  loadView(true), view !== 'stats' && loadStats(true),
-]), $('refresh')));
+$('refresh').addEventListener('click', () => run(() => {
+  if (view === 'gallery') {
+    if (galleryMode === 'cursor') resetGalleryPaging(1);
+    if (!group && !$('search').value.trim()) {
+      return loadGallery({ fresh: true, summary: true, fallbackStats: true });
+    }
+    return Promise.all([loadGallery({ fresh: true }), loadStats(true)]);
+  }
+  if (view === 'stats') return loadStats(true);
+  return Promise.all([loadView(true), loadStats(true)]);
+}, $('refresh')));
 $('search').addEventListener('input', () => {
   clearTimeout(searchTimer);
   listVersion++;
+  linksRequestVersion++;
+  linksLoading = false;
   if (view === 'gallery') {
     resetGalleryPaging(1);
     $('pagination').hidden = true;
@@ -715,13 +753,30 @@ function renderCapacityWidget() {
     progress(usedPercent, '已用容量'));
   if (usedPercent > 100) host.append(el('small', 'error', '已超出免费额度'));
 }
+function applySummary(summary) {
+  if (!summary) return false;
+  statsVersion++;
+  stats = summary;
+  renderGroups();
+  renderCapacityWidget();
+  return true;
+}
+function markStatsDirty() {
+  statsVersion++;
+  statsDirty = true;
+  if (stats) delete stats.byExtension;
+  if (view === 'stats' || !stats) run(() => loadStats(true));
+}
 async function loadStats(fresh = false) {
   const version = ++statsVersion;
-  if (!stats && view === 'stats') $('stats').replaceChildren(empty('正在读取统计…', '', 'stats'));
+  const needFresh = fresh || statsDirty;
+  const hasFullStats = Boolean(stats && Array.isArray(stats.byExtension));
+  if (!hasFullStats && view === 'stats') $('stats').replaceChildren(empty('正在读取统计…', '', 'stats'));
   try {
-    const res = await api('/stats' + (fresh ? '?fresh=1' : ''));
+    const res = await api('/stats' + (needFresh ? '?fresh=1' : ''));
     if (version !== statsVersion) return;
     stats = res.stats;
+    statsDirty = false;
     renderGroups();
     renderCapacityWidget();
     if (view === 'stats') renderStats();
@@ -853,15 +908,19 @@ function clearSelection() {
 }
 $('select-page').addEventListener('click', () => toggleSelectPage(true));
 $('clear').addEventListener('click', clearSelection);
-function refreshObjects(resetPage = false) {
+function refreshObjects(resetPage = false, includeStats = true) {
   if (view === 'gallery') {
     if (resetPage && (currentPage !== 1 || galleryMode === 'cursor')) {
       resetGalleryPaging(1);
       if (!$('search').value.trim()) syncGalleryHash(group, 1, false);
     }
+    if (includeStats && galleryMode === 'page' && !group && !$('search').value.trim()) {
+      run(() => loadGallery({ fresh: true, summary: true, fallbackStats: true }));
+      return;
+    }
     run(() => loadGallery({ fresh: true }));
   }
-  run(() => loadStats(true));
+  if (includeStats) run(() => loadStats(true));
 }
 function askDeleteObject(item, onDeleted) {
   confirmAction('删除文件', `确定永久删除“${item.key}”？`, '删除', async () => {
@@ -886,35 +945,67 @@ function preview(item, dimensions, compact = false) {
     host.setAttribute('aria-label', '查看详情 ' + item.key);
     host.addEventListener('click', () => details(item));
   }
-  function placeholder(text) {
+  function placeholder(text, symbol = 'file', extraCls = '') {
+    const cls = extraCls ? 'placeholder ' + extraCls : 'placeholder';
     host.replaceChildren(compact
-      ? el('div', 'placeholder', icon('file'))
-      : el('div', 'placeholder', icon('file'), text));
+      ? el('div', cls, icon(symbol))
+      : el('div', cls, icon(symbol), text));
+  }
+  // 列表/网格中已禁用对象直接显示占位符，避免发出必然 403 的图片/视频请求
+  if (!dimensions && item.disabled) {
+    placeholder('外链已禁用', 'file', 'is-disabled');
+    return host;
   }
   if (item.contentType.startsWith('video/')) {
-    const video = el('video');
-    video.preload = 'metadata';
-    video.playsInline = true;
-    if (dimensions) {
-      video.controls = true;
-    } else {
-      video.muted = true;
-      video.loop = true;
-      if (!compact) {
-        host.addEventListener('mouseenter', () => { video.play().catch(() => {}); });
-        host.addEventListener('mouseleave', () => { video.pause(); try { video.currentTime = 0; } catch {} });
-      }
+    if (!dimensions && compact) {
+      placeholder('视频', 'video', 'is-video');
+      return host;
     }
-    video.addEventListener('loadedmetadata', () => {
+    let mediaUrl;
+    try { mediaUrl = webURL(item.previewUrl || item.url).href; }
+    catch { placeholder('预览地址无效', 'video', 'is-video'); return host; }
+
+    const mountVideo = (autoplay = false) => {
+      const video = el('video');
+      video.preload = 'metadata';
+      video.playsInline = true;
       if (dimensions) {
-        const dur = Number.isFinite(video.duration) ? ` · ${video.duration.toFixed(1)}s` : '';
-        dimensions.textContent = `${video.videoWidth} × ${video.videoHeight} px${dur}`;
+        video.controls = true;
+      } else {
+        video.muted = true;
+        video.loop = true;
       }
+      video.addEventListener('loadedmetadata', () => {
+        if (dimensions) {
+          const dur = Number.isFinite(video.duration) ? ` · ${video.duration.toFixed(1)}s` : '';
+          dimensions.textContent = `${video.videoWidth} × ${video.videoHeight} px${dur}`;
+        }
+      });
+      video.addEventListener('error', () => placeholder(item.disabled ? '外链已禁用' : '视频预览不可用', 'video', 'is-video'));
+      video.src = mediaUrl;
+      host.replaceChildren(video);
+      if (autoplay) video.play().catch(() => {});
+      return video;
+    };
+
+    if (dimensions) {
+      mountVideo(false);
+      return host;
+    }
+
+    placeholder('悬停预览视频', 'video', 'is-video');
+    let video = null;
+    const ensureLoaded = (play) => {
+      if (!video) video = mountVideo(play);
+      else if (play) video.play().catch(() => {});
+    };
+    host.addEventListener('mouseenter', () => ensureLoaded(true));
+    host.addEventListener('focus', () => ensureLoaded(false));
+    host.addEventListener('mouseleave', () => {
+      if (!video) return;
+      video.pause();
+      try { video.currentTime = 0; } catch {}
     });
-    video.addEventListener('error', () => placeholder(item.disabled ? '外链已禁用' : '视频预览不可用'));
-    try { video.src = webURL(item.previewUrl || item.url).href; }
-    catch { placeholder('预览地址无效'); return host; }
-    host.append(video);
     return host;
   }
   if (!item.contentType.startsWith('image/')) {
@@ -1175,6 +1266,8 @@ async function goToPage(targetPage, { pushHistory = true, preserveOnError = fals
 }
 async function loadGallery({
   fresh = false,
+  summary = false,
+  fallbackStats = false,
   mode = galleryMode,
   targetPage = currentPage,
   targetCursor = undefined,
@@ -1184,8 +1277,11 @@ async function loadGallery({
   guard = null,
 } = {}) {
   const version = ++listVersion;
+  const account = session;
   const grid = $('grid');
   const query = $('search').value.trim();
+  const wantSummary = Boolean(summary && mode !== 'cursor' && !group && !query);
+  const summaryStatsVersion = (wantSummary || fallbackStats) ? ++statsVersion : null;
   $('group-name').textContent = group || '全部图片';
   if (!preserveOnError) {
     clearSelection();
@@ -1207,10 +1303,20 @@ async function loadGallery({
   } else {
     params.set('page', String(targetPage));
     if (fresh) params.set('fresh', '1');
+    if (wantSummary) params.set('summary', '1');
   }
 
   try {
     const res = await api('/objects?' + params);
+    // 即使首屏加载期间用户立即触发搜索导致 listVersion 递增，只要仍属当前会话且未出现更新的统计/摘要请求，
+    // 依然落地侧栏摘要（或回退 loadStats），避免左侧分组与容量条永久空白
+    if (summaryStatsVersion !== null && account === session && summaryStatsVersion === statsVersion) {
+      if (res.summary) {
+        applySummary(res.summary);
+      } else if (fallbackStats) {
+        run(() => loadStats(fresh));
+      }
+    }
     if (version !== listVersion || (guard && !guard())) return false;
 
     if (preserveOnError) {
@@ -1361,7 +1467,7 @@ function details(item) {
         button('生成短链', async () => {
           const { link } = await api('/links', 'POST', { target: item.key });
           showUrl(link.shortUrl, '短链');
-          run(() => loadStats(true));
+          markStatsDirty();
         }, 'button', 'link')));
   }
   shareBox.append(output);
@@ -1394,7 +1500,8 @@ function details(item) {
     const idx = currentItems.findIndex(x => x.key === item.key);
     if (idx >= 0) currentItems[idx] = object;
     if (panel.isConnected && $('modal').open) details(object);
-    refreshObjects();
+    const affectsStats = Boolean(data.moveToGroup || data.moveToKey);
+    refreshObjects(false, affectsStats);
     notice('文件已更新');
   }
   if (isAdmin()) {
@@ -1502,38 +1609,58 @@ uploadDialog.addEventListener('close', () => {
   $('queue').replaceChildren();
   $('copy-all-md').hidden = true;
 });
-function renderQueue() {
-  $('queue').replaceChildren();
-  for (const entry of queue) {
-    const isVideo = entry.file.type.startsWith('video/') || /\.(mp4|m4v|webm|mov)$/i.test(entry.file.name);
-    const thumb = el(isVideo ? 'video' : 'img');
-    thumb.src = entry.url;
-    if (isVideo) {
-      thumb.muted = true;
-      thumb.playsInline = true;
-      thumb.preload = 'metadata';
-    } else {
-      thumb.alt = '';
-    }
-    const row = el('div', 'list-row', thumb,
-      el('div', 'grow', el('strong', 'clip', entry.file.name), el('small', entry.error ? 'error' : '', entry.error || entry.status || bytes(entry.file.size))));
-    if (entry.done) {
-      row.append(
-        button('复制直链', () => copy(entry.done.object.url), 'icon', 'link'),
-        button('复制 Markdown', () => copy(mediaMarkdown(entry.done.object)), 'icon', 'md'),
-      );
-      if (entry.done.shortUrl) row.append(button('复制短链', () => copy(entry.done.shortUrl), 'button'));
-    } else if (!uploading) row.append(button('移除文件', () => {
-      URL.revokeObjectURL(entry.url);
-      queue.splice(queue.indexOf(entry), 1);
-      if (!queue.length) uploadDialog.close();
-      else renderQueue();
-    }, 'icon', 'x'));
-    $('queue').append(row);
+function createQueueRow(entry) {
+  const isVideo = entry.file.type.startsWith('video/') || /\.(mp4|m4v|webm|mov)$/i.test(entry.file.name);
+  const thumb = el(isVideo ? 'video' : 'img');
+  thumb.src = entry.url;
+  if (isVideo) {
+    thumb.muted = true;
+    thumb.playsInline = true;
+    thumb.preload = 'metadata';
+  } else {
+    thumb.alt = '';
   }
-  const doneEntries = queue.filter(e => e.done);
-  $('copy-all-md').hidden = doneEntries.length < 2;
-  $('start-upload').textContent = queue.every(e => e.done) ? '完成' : uploading ? '上传中…' : '开始上传';
+  const statusEl = el('small', '', bytes(entry.file.size));
+  const actionsEl = el('div', 'row');
+  const row = el('div', 'list-row', thumb,
+    el('div', 'grow', el('strong', 'clip', entry.file.name), statusEl),
+    actionsEl);
+  entry.row = row;
+  entry.statusEl = statusEl;
+  entry.actionsEl = actionsEl;
+  updateQueueRow(entry);
+  return row;
+}
+function updateQueueRow(entry) {
+  if (!entry.row) return;
+  entry.statusEl.className = entry.error ? 'error' : '';
+  entry.statusEl.textContent = entry.error || entry.status || bytes(entry.file.size);
+  if (entry.done) {
+    const btns = [
+      button('复制直链', () => copy(entry.done.object.url), 'icon', 'link'),
+      button('复制 Markdown', () => copy(mediaMarkdown(entry.done.object)), 'icon', 'md'),
+    ];
+    if (entry.done.shortUrl) btns.push(button('复制短链', () => copy(entry.done.shortUrl), 'button'));
+    entry.actionsEl.replaceChildren(...btns);
+  } else if (!uploading) {
+    entry.actionsEl.replaceChildren(button('移除文件', () => {
+      URL.revokeObjectURL(entry.url);
+      const idx = queue.indexOf(entry);
+      if (idx >= 0) queue.splice(idx, 1);
+      entry.row.remove();
+      if (!queue.length) uploadDialog.close();
+      else updateQueueControls();
+    }, 'icon', 'x'));
+  } else {
+    entry.actionsEl.replaceChildren();
+  }
+}
+function updateQueueControls() {
+  const doneCount = queue.filter(e => e.done).length;
+  $('copy-all-md').hidden = doneCount < 2;
+  $('start-upload').textContent = queue.length > 0 && doneCount === queue.length
+    ? '完成'
+    : uploading ? '上传中…' : '开始上传';
 }
 $('copy-all-md').addEventListener('click', () => {
   const lines = queue.filter(e => e.done).map(e => mediaMarkdown(e.done.object));
@@ -1555,8 +1682,14 @@ function addFiles(files) {
     $('shorten-field').hidden = !linksAllowed();
     uploadDialog.showModal();
   }
-  for (const file of accepted) queue.push({ file, url: URL.createObjectURL(file) });
-  renderQueue();
+  const frag = document.createDocumentFragment();
+  for (const file of accepted) {
+    const entry = { file, url: URL.createObjectURL(file) };
+    queue.push(entry);
+    frag.append(createQueueRow(entry));
+  }
+  $('queue').append(frag);
+  updateQueueControls();
 }
 for (const id of ['upload', 'add-files']) $(id).addEventListener('click', () => $('files').click());
 $('files').addEventListener('change', event => {
@@ -1594,7 +1727,12 @@ async function webp(file) {
   canvas.height = image.height;
   try { canvas.getContext('2d').drawImage(image, 0, 0); }
   finally { image.close(); }
-  const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.85));
+  let blob;
+  try {
+    blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.85));
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
   if (blob?.type !== 'image/webp') throw new Error('转换失败，请取消 WebP 后重试。');
   return new File([blob], file.name.replace(/\.[^.]*$/, '') + '.webp', { type: blob.type });
 }
@@ -1602,39 +1740,80 @@ submit(uploadForm, async form => {
   if (queue.every(e => e.done)) { uploadDialog.close(); return; }
   const fields = form.elements;
   const account = session;
+  const target = fields.group.value.trim().replace(/\/+$/, '') || 'default';
+  const prefix = account.actor.allowedPrefix;
+  const visibilityVal = fields.visibility.value;
+  const useWebp = fields.webp.checked;
+  const useShorten = fields.shorten.checked && linksAllowed();
+  const pending = queue.filter(e => !e.done);
+  const concurrency = account.actor.role === 'admin' ? 2 : 1;
+
   let successful = 0;
   let lastDone = null;
+  let abortedErr = null;
   uploading = true;
   form.querySelector('fieldset').disabled = form.querySelector('[data-close]').disabled = true;
+  for (const entry of pending) updateQueueRow(entry);
+  updateQueueControls();
+
+  // WebP 转换串行锁避免浏览器并发解码大图的内存峰值；管理员网络上传并发上限 2，协作者保持串行保配额准确
+  let webpChain = Promise.resolve();
+  const convertWebpSerial = file => {
+    const task = webpChain.then(() => {
+      account.controller.signal.throwIfAborted();
+      return webp(file);
+    });
+    webpChain = task.catch(() => {});
+    return task;
+  };
+
   try {
-    for (const entry of queue) {
-      if (entry.done) continue;
-      entry.error = '';
-      entry.status = '正在上传…';
-      renderQueue();
-      try {
-        const file = fields.webp.checked ? await webp(entry.file) : entry.file;
-        account.controller.signal.throwIfAborted();
-        if (file.size > 95 * 1024 * 1024) throw new Error('单文件超过 95 MiB，大文件请使用 CLI 直传 R2 模式。');
-        const data = new FormData();
-        data.set('file', file);
-        const target = fields.group.value.trim().replace(/\/+$/, '') || 'default';
-        const prefix = account.actor.allowedPrefix;
-        if (prefix && (target + '/').startsWith(prefix)) data.set('prefix', target + '/');
-        else data.set('group', target);
-        if (!prefix && target === 'default') data.set('flat', '1');
-        data.set('visibility', fields.visibility.value);
-        if (fields.shorten.checked && linksAllowed()) data.set('shorten', '1');
-        entry.done = await api('/upload', 'POST', data, account);
-        entry.status = entry.done.object.key;
-        if (fields.shorten.checked && !entry.done.shortUrl) entry.status += ' · 未生成短链';
-        lastDone = entry.done;
-        successful++;
-      } catch (err) {
-        if (err.name === 'AbortError') throw err;
-        entry.error = err.message;
+    let nextIndex = 0;
+    const worker = async () => {
+      while (!abortedErr) {
+        const idx = nextIndex++;
+        if (idx >= pending.length) break;
+        const entry = pending[idx];
+        entry.error = '';
+        entry.status = useWebp ? '正在处理…' : '正在上传…';
+        updateQueueRow(entry);
+        try {
+          let file = entry.file;
+          if (useWebp) {
+            file = await convertWebpSerial(entry.file);
+            account.controller.signal.throwIfAborted();
+            entry.status = '正在上传…';
+            updateQueueRow(entry);
+          }
+          account.controller.signal.throwIfAborted();
+          if (file.size > 95 * 1024 * 1024) throw new Error('单文件超过 95 MiB，大文件请使用 CLI 直传 R2 模式。');
+          const params = new URLSearchParams();
+          if (prefix && (target + '/').startsWith(prefix)) params.set('prefix', target + '/');
+          else params.set('group', target);
+          if (!prefix && target === 'default') params.set('flat', '1');
+          params.set('visibility', visibilityVal);
+          if (useShorten) params.set('shorten', '1');
+          const extraHeaders = file.name ? { 'X-Filename': encodeURIComponent(file.name) } : null;
+          entry.done = await api('/upload?' + params, 'POST', file, account, extraHeaders);
+          entry.status = entry.done.object.key;
+          if (fields.shorten.checked && !entry.done.shortUrl) entry.status += ' · 未生成短链';
+          lastDone = entry.done;
+          successful++;
+        } catch (err) {
+          if (err.name === 'AbortError') {
+            abortedErr = err;
+            break;
+          }
+          entry.error = err.message;
+        }
+        updateQueueRow(entry);
+        updateQueueControls();
       }
-    }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, pending.length) }, worker));
+    if (abortedErr) throw abortedErr;
+
     if (successful) refreshObjects(true);
     const failed = queue.filter(e => !e.done).length;
     if (!failed && queue.length === 1 && lastDone) {
@@ -1650,7 +1829,10 @@ submit(uploadForm, async form => {
   } finally {
     uploading = false;
     form.querySelector('fieldset').disabled = form.querySelector('[data-close]').disabled = false;
-    renderQueue();
+    for (const entry of queue) {
+      if (!entry.done) updateQueueRow(entry);
+    }
+    updateQueueControls();
   }
 });
 
@@ -1668,20 +1850,87 @@ function toggle(label, checked, onChange) {
   }, input));
   return input;
 }
-function refreshLinks() {
-  if (view === 'links') run(loadLinks);
-  run(() => loadStats(true));
+function matchesLinkQuery(link, q) {
+  if (!q) return true;
+  const needle = q.toLowerCase();
+  const hay = `${link.slug} ${link.target} ${link.note || ''} ${link.owner || ''}`.toLowerCase();
+  return hay.includes(needle);
+}
+function renderLinksQuotaBar() {
+  const q = $('search').value.trim();
+  if (linksMaxCount !== null && linksMaxCount > 0 && !q && linksTotalCount !== null) {
+    $('links-quota-text').textContent = `个人短链配额：${linksTotalCount} / ${linksMaxCount}`;
+    $('links-quota-bar').hidden = false;
+  } else {
+    $('links-quota-bar').hidden = true;
+  }
+}
+function renderEmptyLinksState() {
+  const q = $('search').value.trim();
+  $('link-list').replaceChildren(
+    empty(q ? '未找到匹配的短链' : '还没有短链', q ? '换个关键词试试。' : '输入网址或图片 Key 即可创建。', 'link'),
+  );
+}
+function prependLinkRow(link) {
+  const host = $('link-list');
+  let card = host.querySelector(':scope > .card');
+  const existing = card ? [...card.children].find(node => node.dataset.slug === link.slug) : null;
+  const existed = Boolean(existing) || currentLinks.some(x => x.slug === link.slug);
+  currentLinks = [link, ...currentLinks.filter(x => x.slug !== link.slug)];
+  if (!existed && linksTotalCount !== null) linksTotalCount++;
+  renderLinksQuotaBar();
+  if (!card) {
+    card = el('div', 'card');
+    host.replaceChildren(card);
+  }
+  const row = linkRow(link);
+  if (existing) existing.replaceWith(row);
+  else card.prepend(row);
+}
+function upsertLinkRow(updated) {
+  const q = $('search').value.trim();
+  const host = $('link-list');
+  const card = host.querySelector(':scope > .card');
+  const existing = card ? [...card.children].find(node => node.dataset.slug === updated.slug) : null;
+  if (!matchesLinkQuery(updated, q)) {
+    currentLinks = currentLinks.filter(x => x.slug !== updated.slug);
+    if (existing) existing.remove();
+    if (!card || !card.childElementCount) renderEmptyLinksState();
+    return;
+  }
+  const idx = currentLinks.findIndex(x => x.slug === updated.slug);
+  if (idx >= 0) currentLinks[idx] = updated;
+  else currentLinks.unshift(updated);
+  const row = linkRow(updated);
+  if (existing) existing.replaceWith(row);
+  else if (card) card.prepend(row);
+}
+function removeLinkRow(slug) {
+  const host = $('link-list');
+  const card = host.querySelector(':scope > .card');
+  const existing = card ? [...card.children].find(node => node.dataset.slug === slug) : null;
+  const existed = Boolean(existing) || currentLinks.some(x => x.slug === slug);
+  currentLinks = currentLinks.filter(x => x.slug !== slug);
+  if (existed && linksTotalCount !== null) linksTotalCount = Math.max(0, linksTotalCount - 1);
+  renderLinksQuotaBar();
+  if (existing) existing.remove();
+  if (!card || !card.childElementCount) renderEmptyLinksState();
 }
 submit($('create-link'), async form => {
   const data = Object.fromEntries(new FormData(form));
   if (!data.ttl) delete data.ttl;
   const { link } = await api('/links', 'POST', data);
   form.reset();
+  const hadSearch = Boolean($('search').value.trim());
   $('search').value = '';
   $('new-link').replaceChildren(result(link.shortUrl, '短链'));
   $('new-link').hidden = false;
+  markStatsDirty();
   notice('短链已创建');
-  refreshLinks();
+  if (view === 'links') {
+    if (hadSearch || linksLoading || !linksLoaded) run(loadLinks);
+    else prependLinkRow(link);
+  }
 });
 function editLink(link) {
   const target = el('input');
@@ -1693,10 +1942,13 @@ function editLink(link) {
   const form = el('form', 'stack', el('label', '', '目标地址', target), el('label', '', '备注', note),
     el('button', 'button primary push', '保存修改'));
   submit(form, async () => {
-    await api('/links/' + encodeURIComponent(link.slug), 'PATCH', { target: target.value.trim(), note: note.value.trim() });
+    const { link: updated } = await api('/links/' + encodeURIComponent(link.slug), 'PATCH', { target: target.value.trim(), note: note.value.trim() });
     if (form.isConnected) $('modal').close();
     notice('短链已更新');
-    if (view === 'links') run(loadLinks);
+    if (view === 'links') {
+      if (linksLoading || !linksLoaded) run(loadLinks);
+      else upsertLinkRow(updated);
+    }
   });
   modal('编辑短链 · ' + link.slug, form);
 }
@@ -1719,38 +1971,50 @@ function linkRow(link) {
   const path = '/links/' + encodeURIComponent(link.slug);
   const actions = el('div', 'row',
     toggle((link.disabled ? '启用' : '禁用') + '短链 ' + link.slug, !link.disabled, async enabled => {
-      await api(path, 'PATCH', { disabled: !enabled });
-      if (view === 'links') run(loadLinks);
+      const { link: updated } = await api(path, 'PATCH', { disabled: !enabled });
+      if (view === 'links') {
+        if (linksLoading || !linksLoaded) run(loadLinks);
+        else upsertLinkRow(updated);
+      }
     }),
     button('编辑短链', () => editLink(link), 'icon', 'edit'),
     button('删除短链', () => confirmAction('删除短链', `删除“${link.shortUrl}”后，原地址会失效。`, '删除', async () => {
       await api(path, 'DELETE');
       $('new-link').hidden = true;
-      refreshLinks();
+      markStatsDirty();
+      if (view === 'links') {
+        if (linksLoading || !linksLoaded) run(loadLinks);
+        else removeLinkRow(link.slug);
+      }
       notice('短链已删除');
     }), 'icon danger', 'trash'));
-  return el('div', 'list-row', info, el('div', 'row', badge(link.targetType === 'image' ? '图片' : '网址'),
+  const row = el('div', 'list-row', info, el('div', 'row', badge(link.targetType === 'image' ? '图片' : '网址'),
     badge(link.mode === 'proxy' ? '代理' : '跳转'), status), actions);
+  row.dataset.slug = link.slug;
+  return row;
 }
 async function loadLinks() {
   const version = ++listVersion;
+  const req = ++linksRequestVersion;
+  linksLoading = true;
   const host = $('link-list');
   const q = $('search').value.trim();
   host.replaceChildren(empty('正在加载…', '', 'link'));
   try {
     const res = await api('/links' + (q ? '?q=' + encodeURIComponent(q) : ''));
     if (version !== listVersion) return;
-    if (res.maxLinks !== undefined && res.maxLinks > 0 && !q) {
-      $('links-quota-text').textContent = `个人短链配额：${res.count} / ${res.maxLinks}`;
-      $('links-quota-bar').hidden = false;
-    } else {
-      $('links-quota-bar').hidden = true;
-    }
+    currentLinks = res.items;
+    linksLoaded = true;
+    if (res.maxLinks !== undefined) linksMaxCount = res.maxLinks;
+    if (!q) linksTotalCount = res.count;
+    renderLinksQuotaBar();
     const items = res.items;
     host.replaceChildren(items.length ? el('div', 'card', ...items.map(linkRow)) :
       empty(q ? '未找到匹配的短链' : '还没有短链', q ? '换个关键词试试。' : '输入网址或图片 Key 即可创建。', 'link'));
   } catch (err) {
     if (version === listVersion && err.name !== 'AbortError') host.replaceChildren(empty('无法打开短链列表', err.message, 'link'));
+  } finally {
+    if (req === linksRequestVersion) linksLoading = false;
   }
 }
 
@@ -1808,6 +2072,126 @@ function showSecretModal(title, subtitle, token) {
     el('code', '', command)));
 }
 
+function mergeUserUsage(prev, next) {
+  return {
+    ...prev,
+    ...next,
+    objectCount: prev?.objectCount ?? next.objectCount ?? 0,
+    totalBytes: prev?.totalBytes ?? next.totalBytes ?? 0,
+    group: next.group || prev?.group || '',
+    allowedPrefix: next.allowedPrefix || prev?.allowedPrefix || '',
+    effectiveQuotaMb: next.effectiveQuotaMb ?? prev?.effectiveQuotaMb ?? 0,
+  };
+}
+function renderEmptyUsersState() {
+  $('users').replaceChildren(el('small', '', '还没有协作者。上方新建密钥用户，或开启 GitHub OAuth 后让协作者自助登录。'));
+}
+function prependUserRow(newUser) {
+  currentUsers = [newUser, ...currentUsers.filter(u => u.id !== newUser.id)];
+  const host = $('users');
+  if (!host.querySelector('.list-row')) {
+    host.replaceChildren(userRow(newUser));
+    return;
+  }
+  const existing = [...host.children].find(node => node.dataset.userId === newUser.id);
+  const row = userRow(newUser);
+  if (existing) existing.replaceWith(row);
+  else host.prepend(row);
+}
+function replaceUserRow(prevUser, updatedUser) {
+  const merged = mergeUserUsage(prevUser, updatedUser);
+  const idx = currentUsers.findIndex(u => u.id === merged.id);
+  if (idx >= 0) currentUsers[idx] = merged;
+  const host = $('users');
+  const existing = [...host.children].find(node => node.dataset.userId === merged.id);
+  if (existing) existing.replaceWith(userRow(merged));
+}
+function removeUserRow(userId) {
+  currentUsers = currentUsers.filter(u => u.id !== userId);
+  const host = $('users');
+  const existing = [...host.children].find(node => node.dataset.userId === userId);
+  if (existing) existing.remove();
+  if (!host.querySelector('.list-row')) renderEmptyUsersState();
+}
+function userRow(user) {
+  const path = '/users/' + encodeURIComponent(user.id);
+  const av = el('span', 'user-avatar');
+  setAvatar(av, user.displayName || user.username, user.avatarUrl);
+  const quotaText = user.effectiveQuotaMb > 0 ? ` / ${user.effectiveQuotaMb} MB` : ' / 不限';
+  const info = el('div', 'grow',
+    el('div', 'row wrap',
+      el('strong', '', user.displayName || user.username),
+      badge(user.source === 'github' ? 'GitHub' : '密钥'),
+      user.disabled ? badge('已禁用', 'error') : badge('正常', 'good')),
+    el('small', 'user-meta', `${user.allowedPrefix} · ${number(user.objectCount)} 个文件 · ${bytesMiB(user.totalBytes)}${quotaText}`));
+
+  const actions = el('div', 'row',
+    button('查看TA的文件', () => chooseGroup(user.group), 'icon', 'gallery'),
+    button('查看/复制密钥', async () => {
+      const sec = await api(path + '/secret');
+      showSecretModal(
+        `协作者密钥 · ${sec.displayName}`,
+        `专属目录：${sec.allowedPrefix}。如密钥不慎泄露，可点击重置立即作废旧令牌。`,
+        sec.token,
+      );
+    }, 'icon', 'key'),
+    button('重置密钥', () => confirmAction(
+      '重置协作者密钥',
+      `重置后，“${user.displayName}”原有的网页与终端登录都将立即失效，需使用新密钥重新登录。`,
+      '确认重置',
+        async () => {
+          const rotated = await api(path + '/rotate', 'POST');
+          showSecretModal(
+            `已重置密钥 · ${rotated.user.displayName}`,
+            '旧密钥已作废，请将新密钥或一键命令发给对方。',
+            rotated.token,
+          );
+          if (usersLoading || !usersLoaded) run(loadUsers);
+          else replaceUserRow(user, rotated.user);
+          markStatsDirty();
+        },
+      ), 'icon', 'refresh'),
+      toggle((user.disabled ? '启用' : '禁用') + '协作者 ' + user.displayName, !user.disabled, async enabled => {
+        const { user: updated } = await api(path, 'PATCH', { disabled: !enabled });
+        if (usersLoading || !usersLoaded) run(loadUsers);
+        else replaceUserRow(user, updated);
+        markStatsDirty();
+      }),
+      button('删除协作者', () => {
+        const purgeBox = el('input');
+        purgeBox.type = 'checkbox';
+        const extra = user.objectCount > 0
+          ? el('label', 'check', purgeBox, `同时永久删除 ${user.allowedPrefix} 下的 ${user.objectCount} 个文件`)
+          : null;
+        confirmAction(
+          '删除协作者',
+          `删除后，“${user.displayName}”将无法再登录或上传。`,
+          '确认删除',
+          async () => {
+            const q = purgeBox.checked ? '?purgeFiles=1' : '';
+            const del = await api(path + q, 'DELETE');
+            if (del.hasMoreFiles || usersLoading || !usersLoaded) {
+              run(loadUsers);
+            } else {
+              removeUserRow(user.id);
+            }
+            if (del.purgedFiles > 0) run(() => loadStats(true));
+            else markStatsDirty();
+            if (del.hasMoreFiles) {
+              notice(`已停用并清理首批 ${del.purgedFiles} 个文件，目录仍有剩余，请再次点击删除以继续清空`, true);
+            } else {
+              notice(del.purgedFiles ? `已删除协作者并清理 ${del.purgedFiles} 个文件` : '已删除协作者');
+            }
+          },
+          extra,
+        );
+      }, 'icon danger', 'trash'));
+
+  const row = el('div', 'list-row', av, info, actions);
+  row.dataset.userId = user.id;
+  return row;
+}
+
 submit($('create-user'), async form => {
   const data = new FormData(form);
   const displayName = String(data.get('displayName') || '').trim();
@@ -1823,94 +2207,36 @@ submit($('create-user'), async form => {
     `专属目录为 ${user.allowedPrefix}。密钥已加密保存，后续随时可在协作者列表中查看或重置。`,
     token,
   );
-  run(loadUsers);
+  if (usersLoading || !usersLoaded) run(loadUsers);
+  else prependUserRow(user);
+  markStatsDirty();
 });
 
 async function loadUsers() {
   const version = ++usersVersion;
-  const res = await api('/users');
-  if (version !== usersVersion) return;
-  const statusBadge = $('github-oauth-status');
-  if (res.configured) {
-    statusBadge.textContent = res.githubLoginEnabled ? 'GitHub 登录已开启' : 'GitHub 登录已暂停';
-    statusBadge.className = 'badge push ' + (res.githubLoginEnabled ? 'good' : 'warning');
-  } else {
-    statusBadge.textContent = 'GitHub 登录未配置';
-    statusBadge.className = 'badge push';
-  }
+  usersLoading = true;
+  try {
+    const res = await api('/users');
+    if (version !== usersVersion) return;
+    const statusBadge = $('github-oauth-status');
+    if (res.configured) {
+      statusBadge.textContent = res.githubLoginEnabled ? 'GitHub 登录已开启' : 'GitHub 登录已暂停';
+      statusBadge.className = 'badge push ' + (res.githubLoginEnabled ? 'good' : 'warning');
+    } else {
+      statusBadge.textContent = 'GitHub 登录未配置';
+      statusBadge.className = 'badge push';
+    }
 
-  const host = $('users');
-  host.replaceChildren();
-  if (!res.users.length) {
-    host.append(el('small', '', '还没有协作者。上方新建密钥用户，或开启 GitHub OAuth 后让协作者自助登录。'));
-    return;
-  }
-  for (const user of res.users) {
-    const path = '/users/' + encodeURIComponent(user.id);
-    const av = el('span', 'user-avatar');
-    setAvatar(av, user.displayName || user.username, user.avatarUrl);
-    const quotaText = user.effectiveQuotaMb > 0 ? ` / ${user.effectiveQuotaMb} MB` : ' / 不限';
-    const info = el('div', 'grow',
-      el('div', 'row wrap',
-        el('strong', '', user.displayName || user.username),
-        badge(user.source === 'github' ? 'GitHub' : '密钥'),
-        user.disabled ? badge('已禁用', 'error') : badge('正常', 'good')),
-      el('small', 'user-meta', `${user.allowedPrefix} · ${number(user.objectCount)} 个文件 · ${bytesMiB(user.totalBytes)}${quotaText}`));
-
-    const actions = el('div', 'row',
-      button('查看TA的文件', () => chooseGroup(user.group), 'icon', 'gallery'),
-      button('查看/复制密钥', async () => {
-        const sec = await api(path + '/secret');
-        showSecretModal(
-          `协作者密钥 · ${sec.displayName}`,
-          `专属目录：${sec.allowedPrefix}。如密钥不慎泄露，可点击重置立即作废旧令牌。`,
-          sec.token,
-        );
-      }, 'icon', 'key'),
-      button('重置密钥', () => confirmAction(
-        '重置协作者密钥',
-        `重置后，“${user.displayName}”原有的网页与终端登录都将立即失效，需使用新密钥重新登录。`,
-        '确认重置',
-        async () => {
-          const rotated = await api(path + '/rotate', 'POST');
-          showSecretModal(
-            `已重置密钥 · ${rotated.user.displayName}`,
-            '旧密钥已作废，请将新密钥或一键命令发给对方。',
-            rotated.token,
-          );
-          run(loadUsers);
-        },
-      ), 'icon', 'refresh'),
-      toggle((user.disabled ? '启用' : '禁用') + '协作者 ' + user.displayName, !user.disabled, async enabled => {
-        await api(path, 'PATCH', { disabled: !enabled });
-        run(loadUsers);
-      }),
-      button('删除协作者', () => {
-        const purgeBox = el('input');
-        purgeBox.type = 'checkbox';
-        const extra = user.objectCount > 0
-          ? el('label', 'check', purgeBox, `同时永久删除 ${user.allowedPrefix} 下的 ${user.objectCount} 个文件`)
-          : null;
-        confirmAction(
-          '删除协作者',
-          `删除后，“${user.displayName}”将无法再登录或上传。`,
-          '确认删除',
-          async () => {
-            const q = purgeBox.checked ? '?purgeFiles=1' : '';
-            const del = await api(path + q, 'DELETE');
-            run(loadUsers);
-            if (del.purgedFiles) run(() => loadStats(true));
-            if (del.hasMoreFiles) {
-              notice(`已停用并清理首批 ${del.purgedFiles} 个文件，目录仍有剩余，请再次点击删除以继续清空`, true);
-            } else {
-              notice(del.purgedFiles ? `已删除协作者并清理 ${del.purgedFiles} 个文件` : '已删除协作者');
-            }
-          },
-          extra,
-        );
-      }, 'icon danger', 'trash'));
-
-    host.append(el('div', 'list-row', av, info, actions));
+    currentUsers = res.users;
+    usersLoaded = true;
+    const host = $('users');
+    if (!res.users.length) {
+      renderEmptyUsersState();
+      return;
+    }
+    host.replaceChildren(...res.users.map(userRow));
+  } finally {
+    if (version === usersVersion) usersLoading = false;
   }
 }
 

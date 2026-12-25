@@ -16,12 +16,11 @@ import {
   errorResponse,
   isGithubOAuthConfigured,
   jsonResponse,
-  purgeEdgeCache,
   resolveSigningSecret,
   resolveVaultSecret,
   type WorkerEnv,
 } from './env.js';
-import { invalidateStatsCache } from './stats.js';
+import { invalidateMediaCache } from './stats.js';
 
 const OAUTH_COOKIE_NAME = 'cfbed_gh_state';
 const OAUTH_STATE_TTL_SEC = 600;
@@ -746,7 +745,7 @@ export async function handlePatchUser(
 export async function handleDeleteUser(
   request: Request,
   env: WorkerEnv,
-  policy: PolicyConfig,
+  _policy: PolicyConfig,
   rawId: string,
 ): Promise<Response> {
   const id = rawId.trim();
@@ -762,7 +761,6 @@ export async function handleDeleteUser(
   let purgedFiles = 0;
   let hasMoreFiles = false;
   if (purgeFiles && existing.allowedPrefix) {
-    const reqOrigin = url.origin;
     let cursor: string | undefined;
     for (let page = 0; page < 20; page++) {
       const listed = await env.BUCKET.list({
@@ -773,14 +771,6 @@ export async function handleDeleteUser(
       const keys = listed.objects.map((o) => o.key);
       if (keys.length > 0) {
         await env.BUCKET.delete(keys);
-        await Promise.all(
-          keys.map(async (k) => {
-            await purgeEdgeCache(reqOrigin, k);
-            if (policy.publicBaseUrl && !policy.publicBaseUrl.startsWith(reqOrigin)) {
-              await purgeEdgeCache(policy.publicBaseUrl, k);
-            }
-          }),
-        );
         purgedFiles += keys.length;
       }
       if (!listed.truncated) {
@@ -790,7 +780,9 @@ export async function handleDeleteUser(
       hasMoreFiles = true;
       cursor = listed.cursor;
     }
-    invalidateStatsCache();
+    if (purgedFiles > 0) {
+      invalidateMediaCache();
+    }
   }
 
   // 若一次请求尚未清完该目录全部文件，先停用账号并保留记录，方便管理员再次点击继续清空

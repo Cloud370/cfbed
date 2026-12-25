@@ -55,6 +55,7 @@ curl -fsS -X POST -H "Authorization: Bearer $TOKEN" \
 | `q` | 按 key、原文件名或上传者子串搜索 |
 | `limit` | 每页数量，默认 `60`，最大 `200` |
 | `page` | 页码（从 `1` 开始）；传入后优先启用全局按上传时间降序分页，额外返回 `page`、`limit`、`total`、`totalPages`、`hasPrev`、`hasNext`、`truncated`（超 20,000 对象截断时同时返回 `nextCursor` 供游标续读） |
+| `summary` | 传 `1` 且处于无 `group` / `prefix` / `q` 筛选、未截断的 `page` 分页模式时，顺带返回轻量侧栏摘要 `summary`（含 `totalObjects`、`totalBytes`、`quotaBytes`、`usedPercent`、`usedGb`、`quotaGb`、`groups` 等，省去额外 `/api/stats` 扫桶） |
 | `fresh` | 传 `1` 时跳过短暂列举缓存（用于 `page` 分页模式强制刷新） |
 | `cursor` | 游标分页模式下的下一页游标（未传 `page` 时生效） |
 

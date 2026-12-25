@@ -454,6 +454,9 @@ progress::-moz-progress-bar { background: var(--fill); border-radius: 99px; }
 .placeholder, .empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--muted); text-align: center; overflow-wrap: anywhere; }
 .placeholder { font-size: 11px; font-family: var(--mono); letter-spacing: .04em; padding: 12px; }
 .placeholder svg { width: 26px; height: 26px; stroke-width: 1.4; color: var(--faint); }
+.placeholder.is-video { width: 100%; height: 100%; background: var(--inset); font-family: inherit; letter-spacing: 0; font-size: 11.5px; color: var(--muted); }
+.placeholder.is-video svg { width: 28px; height: 28px; color: var(--sub); }
+.placeholder.is-disabled { font-family: inherit; letter-spacing: 0; color: var(--faint); }
 .tile-info { padding: 11px 12px 8px; }
 .tile-info > button { max-width: 100%; font-weight: 500; font-size: 13px; letter-spacing: -.005em; text-align: left; }
 .tile-info > button:hover { color: var(--accent); }
@@ -494,6 +497,7 @@ progress::-moz-progress-bar { background: var(--fill); border-radius: 99px; }
 }
 .media-row .preview.thumb .placeholder { padding: 4px; gap: 0; font-size: 9px; }
 .media-row .preview.thumb .placeholder svg { width: 16px; height: 16px; }
+.media-row .preview.thumb .placeholder.is-video svg { width: 17px; height: 17px; }
 .media-row .preview.thumb img, .media-row .preview.thumb video { transition: transform .35s var(--ease); }
 .media-row .preview.thumb:hover img, .media-row .preview.thumb:hover video { transform: scale(1.06); }
 .media-main { min-width: 0; display: grid; gap: 2px; }

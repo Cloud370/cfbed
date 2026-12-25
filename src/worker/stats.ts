@@ -21,8 +21,17 @@ import { countLinksByActor } from './links.js';
 
 /**
  * 轻量空间占用计算：仅扫描单个协作者目录前缀，不读取短链，避免上传路径被短链数量拖慢。
+ * 传入 `stopAboveBytes` 时，一旦累计超过该阈值立即停止后续 R2 LIST 翻页。
  */
-export async function computePrefixBytes(bucket: R2Bucket, prefix: string): Promise<number> {
+export async function computePrefixBytes(
+  bucket: R2Bucket,
+  prefix: string,
+  stopAboveBytes?: number,
+): Promise<number> {
+  const hasStop = typeof stopAboveBytes === 'number' && Number.isFinite(stopAboveBytes);
+  if (hasStop && stopAboveBytes < 0) {
+    return 0;
+  }
   let total = 0;
   let cursor: string | undefined;
   for (let page = 0; page < 20; page++) {
@@ -30,12 +39,93 @@ export async function computePrefixBytes(bucket: R2Bucket, prefix: string): Prom
     for (const obj of listed.objects) {
       if (!obj.key.startsWith(INTERNAL_PREFIX)) {
         total += obj.size;
+        if (hasStop && total > stopAboveBytes) {
+          return total;
+        }
       }
     }
     if (!listed.truncated) break;
     cursor = listed.cursor;
   }
   return total;
+}
+
+export interface BucketSummary {
+  totalObjects: number;
+  totalBytes: number;
+  quotaBytes: number;
+  usedPercent: number;
+  usedGb: number;
+  quotaGb: number;
+  memberQuotaBytes?: number;
+  groups: GroupSummary[];
+  truncated: boolean;
+  generatedAt: string;
+}
+
+/**
+ * 从已列举的媒体对象列表中提取侧栏所需的轻量分组与容量摘要，
+ * 与 BucketStats 字段保持一致（省略 totalLinks / byExtension / analytics）。
+ */
+export function summarizeListedObjects(
+  objects: ReadonlyArray<{ key: string; size: number }>,
+  policy: PolicyConfig,
+  actor?: AuthActor,
+  truncated = false,
+): BucketSummary {
+  const isMember = Boolean(actor && actor.role === 'member');
+  const memberQuotaMb = isMember ? (actor?.quotaMb ?? policy.memberQuotaMb) : 0;
+
+  let totalObjects = 0;
+  let totalBytes = 0;
+  const groupMap = new Map<string, GroupSummary>();
+
+  for (const obj of objects) {
+    if (obj.key.startsWith(INTERNAL_PREFIX)) continue;
+    totalObjects++;
+    totalBytes += obj.size;
+
+    const groupName = extractGroupFromKey(obj.key);
+    const groupPrefix = groupName === 'default' ? '' : `${groupName}/`;
+    let grp = groupMap.get(groupName);
+    if (!grp) {
+      grp = {
+        name: groupName,
+        prefix: groupPrefix,
+        count: 0,
+        bytes: 0,
+        isPrivate: groupPrefix ? isKeyInPrivatePrefix(groupPrefix, policy.privatePrefixes) : false,
+      };
+      groupMap.set(groupName, grp);
+    }
+    grp.count++;
+    grp.bytes += obj.size;
+  }
+
+  const groups = [...groupMap.values()].sort((a, b) => {
+    if (a.name === 'default') return 1;
+    if (b.name === 'default') return -1;
+    return b.count - a.count || a.name.localeCompare(b.name);
+  });
+
+  const memberQuotaBytes = isMember && memberQuotaMb > 0 ? memberQuotaMb * 1024 * 1024 : 0;
+  const quotaBytes = memberQuotaBytes > 0 ? memberQuotaBytes : R2_FREE_TIER.storageBytes;
+  const usedPercent = Number(((totalBytes / quotaBytes) * 100).toFixed(2));
+  const usedGb = Number((totalBytes / 1_000_000_000).toFixed(3));
+  const quotaGb = Number((quotaBytes / 1_000_000_000).toFixed(1));
+
+  return {
+    totalObjects,
+    totalBytes,
+    quotaBytes,
+    usedPercent,
+    usedGb,
+    quotaGb,
+    ...(isMember ? { memberQuotaBytes } : {}),
+    groups,
+    truncated,
+    generatedAt: new Date().toISOString(),
+  };
 }
 
 interface StatsCacheEntry {
@@ -45,15 +135,29 @@ interface StatsCacheEntry {
   expiresAt: number;
 }
 
+const MAX_STATS_CACHE_ENTRIES = 16;
 const statsCache = new Map<string, StatsCacheEntry>();
-let cacheEpoch = 0;
+let mediaCacheEpoch = 0;
+let statsEpoch = 0;
 
-export function getCacheEpoch(): number {
-  return cacheEpoch;
+export function getMediaCacheEpoch(): number {
+  return mediaCacheEpoch;
 }
 
+export function getCacheEpoch(): number {
+  return mediaCacheEpoch;
+}
+
+/** 仅清理统计缓存（如短链变更），不影响媒体列表缓存 */
 export function invalidateStatsCache(): void {
-  cacheEpoch++;
+  statsEpoch++;
+  statsCache.clear();
+}
+
+/** 清理统计缓存并使媒体列表缓存失效（对象增删改、协作者清文件、策略变更） */
+export function invalidateMediaCache(): void {
+  mediaCacheEpoch++;
+  statsEpoch++;
   statsCache.clear();
 }
 
@@ -201,6 +305,9 @@ export async function computeBucketStats(
     return cached.stats;
   }
 
+  // 记录扫描起点代数，防止扫描期间发生写操作失效缓存后，旧扫描结果并发回填污染 statsCache
+  const startEpoch = statsEpoch;
+
   let totalObjects = 0;
   let totalBytes = 0;
   let totalLinks = 0;
@@ -312,12 +419,25 @@ export async function computeBucketStats(
     ...(analytics ? { analytics } : {}),
   };
 
-  statsCache.set(cacheKey, {
-    bucket: env.BUCKET,
-    scopeKey: cacheKey,
-    stats,
-    expiresAt: Date.now() + STATS_CACHE_TTL_MS,
-  });
+  if (statsEpoch === startEpoch) {
+    const writeNow = Date.now();
+    for (const [k, entry] of statsCache) {
+      if (entry.expiresAt <= writeNow) statsCache.delete(k);
+    }
+    if (statsCache.has(cacheKey)) {
+      statsCache.delete(cacheKey);
+    } else if (statsCache.size >= MAX_STATS_CACHE_ENTRIES) {
+      const oldestKey = statsCache.keys().next().value;
+      if (oldestKey !== undefined) statsCache.delete(oldestKey);
+    }
+
+    statsCache.set(cacheKey, {
+      bucket: env.BUCKET,
+      scopeKey: cacheKey,
+      stats,
+      expiresAt: writeNow + STATS_CACHE_TTL_MS,
+    });
+  }
 
   return stats;
 }
