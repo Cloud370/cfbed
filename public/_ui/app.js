@@ -3,11 +3,34 @@ const nav = [...document.querySelectorAll('nav a')];
 const mobile = matchMedia('(max-width: 860px)');
 const selected = new Set();
 const accountKey = 'cfbed-accounts';
-let session, view, stats, cursor, group = '';
+const viewModeKey = 'cfbed-gallery-view';
+const pageSizeKey = 'cfbed-page-size';
+const pageSizeOptions = [12, 24, 48, 100];
+let session, view, stats, group = '';
+let galleryView = 'grid';
+let pageSize = 24;
+let galleryMode = 'page';
+let currentPage = 1, totalPages = 1, totalItems = 0;
+let galleryTruncated = false;
+let cursorHistory = [null];
+let cursorNext = null;
+let cursorFromTruncation = false;
+let currentItems = [];
+let activeDetailKey = '', activeHash = '';
+let detailVersion = 0;
+let steppingDetailVersion = 0;
 let searchTimer, noticeTimer, loginRequest, healthTimer;
 let listVersion = 0, statsVersion = 0, settingsVersion = 0, usersVersion = 0;
 let pendingCliCode = '';
 let accounts = [];
+
+try {
+  const savedView = localStorage.getItem(viewModeKey);
+  if (savedView === 'grid' || savedView === 'list') galleryView = savedView;
+  const savedSize = Number(localStorage.getItem(pageSizeKey));
+  if (pageSizeOptions.includes(savedSize)) pageSize = savedSize;
+} catch {}
+$('page-size').value = String(pageSize);
 
 function el(tag, cls = '', ...children) {
   const node = document.createElement(tag);
@@ -66,10 +89,19 @@ function submit(form, action) {
     if (!control?.disabled) run(() => action(form), control);
   });
 }
-function modal(title, content, style = '', titleBadges = null) {
+function modal(title, content, style = '', titleBadges = null, headerTools = null) {
   const titleEl = $('modal-title');
   titleEl.replaceChildren(el('span', 'clip', title));
   if (titleBadges) titleEl.append(titleBadges);
+  const toolsEl = $('modal-tools');
+  if (headerTools) {
+    toolsEl.replaceChildren(headerTools);
+    toolsEl.hidden = false;
+  } else {
+    toolsEl.replaceChildren();
+    toolsEl.hidden = true;
+  }
+  if (style !== 'detail') activeDetailKey = '';
   $('modal-body').replaceChildren(content);
   $('modal').className = style;
   if (!$('modal').open) $('modal').showModal();
@@ -101,7 +133,13 @@ document.querySelectorAll('dialog').forEach(dialog => {
   dialog.addEventListener('close', () => {
     closeCustomSelects();
     if (dialog.contains($('toast'))) document.body.append($('toast'));
-    if (dialog === $('modal') && !dialog.open) $('modal-body').replaceChildren();
+    if (dialog === $('modal') && !dialog.open) {
+      detailVersion++;
+      activeDetailKey = '';
+      $('modal-tools').replaceChildren();
+      $('modal-tools').hidden = true;
+      $('modal-body').replaceChildren();
+    }
     if (dialog === $('confirmation') && !dialog.open) $('confirm-extra').replaceChildren();
   });
 });
@@ -235,6 +273,10 @@ function bytesMiB(n) {
   return `${n} B`;
 }
 const date = value => new Date(value).toLocaleString('zh-CN', { hour12: false });
+const shortDate = value => new Date(value).toLocaleString('zh-CN', {
+  year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hour12: false,
+});
 const number = n => n.toLocaleString('zh-CN');
 const isAdmin = () => session?.actor.role === 'admin';
 const linksAllowed = () => isAdmin() || (session?.actor.maxLinks ?? 0) !== 0;
@@ -342,20 +384,39 @@ async function checkLoginNodeHealth(rawUrl = '') {
   }
 }
 
+function resetGalleryPaging(page = 1) {
+  galleryMode = 'page';
+  currentPage = page;
+  totalPages = 1;
+  totalItems = 0;
+  galleryTruncated = false;
+  cursorHistory = [null];
+  cursorNext = null;
+  cursorFromTruncation = false;
+}
+function hasNextPage() {
+  return galleryMode === 'cursor' ? Boolean(cursorNext) : currentPage < totalPages;
+}
 function resetSession() {
   session?.controller.abort();
-  session = stats = view = cursor = null;
+  session = stats = view = null;
   group = '';
+  resetGalleryPaging(1);
+  currentItems = [];
+  activeDetailKey = '';
+  activeHash = '';
   clearTimeout(searchTimer);
   drawer();
   document.querySelectorAll('dialog[open]').forEach(d => d.close());
-  for (const id of ['grid','link-list','groups','users','capacity','local-accounts','stats','suggestions','new-link','saved-login','modal-body']) $(id).replaceChildren();
+  for (const id of ['grid','link-list','groups','users','capacity','local-accounts','stats','suggestions','new-link','saved-login','modal-body','modal-tools','pager-nav']) $(id).replaceChildren();
   for (const id of ['create-link','policy','collab-policy','create-user','login']) $(id).reset();
-  $('login-error').textContent = $('search').value = '';
+  $('login-error').textContent = $('search').value = $('pager-summary').textContent = '';
   $('custom').open = false;
   $('new-link').hidden = true;
   $('member-notice').hidden = true;
   $('links-quota-bar').hidden = true;
+  $('pagination').hidden = true;
+  $('modal-tools').hidden = true;
   $('login-docs').href = '/api.md';
   $('node-url').placeholder = location.origin;
   $('toast').hidden = true;
@@ -486,19 +547,35 @@ function parseRouteHash() {
   const raw = location.hash || '#/gallery';
   const [pathPart, queryPart] = raw.split('?');
   const params = new URLSearchParams(queryPart || '');
-  return { path: pathPart || '#/gallery', group: params.get('group') || '' };
+  const rawPage = Number(params.get('page'));
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+  return { path: pathPart || '#/gallery', group: params.get('group') || '', page };
 }
-function galleryHash(targetGroup) {
-  return targetGroup ? '#/gallery?group=' + encodeURIComponent(targetGroup) : '#/gallery';
+function galleryHash(targetGroup, targetPage = 1) {
+  const params = new URLSearchParams();
+  if (targetGroup) params.set('group', targetGroup);
+  if (targetPage > 1) params.set('page', String(targetPage));
+  return params.size ? '#/gallery?' + params : '#/gallery';
+}
+function syncGalleryHash(targetGroup, targetPage, push = false) {
+  const next = galleryHash(targetGroup, targetPage);
+  if (location.hash !== next) {
+    if (push) history.pushState(null, '', next);
+    else history.replaceState(null, '', next);
+  }
+  activeHash = location.hash;
 }
 function route() {
   if (!session) return;
   drawer();
+  if ($('modal').open && $('modal').classList.contains('detail')) $('modal').close();
   const parsed = parseRouteHash();
   const active = nav.find(a => !a.hidden && a.hash === parsed.path) || nav.find(a => !a.hidden);
   group = active.dataset.view === 'gallery' ? parsed.group : '';
-  const canonical = active.dataset.view === 'gallery' ? galleryHash(group) : active.hash;
+  resetGalleryPaging(active.dataset.view === 'gallery' ? parsed.page : 1);
+  const canonical = active.dataset.view === 'gallery' ? galleryHash(group, currentPage) : active.hash;
   if (location.hash !== canonical) history.replaceState(null, '', canonical);
+  activeHash = location.hash;
   clearTimeout(searchTimer);
   listVersion++;
   view = active.dataset.view;
@@ -519,29 +596,36 @@ function route() {
   run(() => loadView());
 }
 function loadView(fresh = false) {
-  if (view === 'gallery') return loadGallery();
+  if (view === 'gallery') {
+    if (fresh && galleryMode === 'cursor') resetGalleryPaging(1);
+    return loadGallery({ fresh });
+  }
   if (view === 'links') return loadLinks();
   if (view === 'stats') return loadStats(fresh);
   if (view === 'settings') return loadSettings();
 }
 function chooseGroup(name) {
-  const nextHash = galleryHash(name);
+  const nextHash = galleryHash(name, 1);
   if (location.hash !== nextHash) location.hash = nextHash;
   else route();
 }
-window.addEventListener('hashchange', () => {
+function handleLocationChange() {
   if (!session) return;
   if (location.hash.startsWith('#cli_code=')) {
     const code = decodeURIComponent(location.hash.slice('#cli_code='.length)).split('&')[0] || '';
     history.replaceState(null, '', '#/gallery');
+    activeHash = location.hash;
     if (code) {
       pendingCliCode = code;
       showCliApproveModal(code);
     }
     return;
   }
+  if (location.hash === activeHash) return;
   route();
-});
+}
+window.addEventListener('hashchange', handleLocationChange);
+window.addEventListener('popstate', handleLocationChange);
 document.querySelector('nav').addEventListener('click', event => {
   const a = event.target.closest('a');
   if (a?.dataset.view === 'gallery' && location.hash !== '#/gallery') return;
@@ -553,10 +637,29 @@ $('refresh').addEventListener('click', () => run(() => Promise.all([
 $('search').addEventListener('input', () => {
   clearTimeout(searchTimer);
   listVersion++;
-  $('more').hidden = true;
+  if (view === 'gallery') {
+    resetGalleryPaging(1);
+    $('pagination').hidden = true;
+    syncGalleryHash(group, 1, false);
+  }
   searchTimer = setTimeout(() => run(() => loadView()), 300);
 });
 document.addEventListener('keydown', event => {
+  if ($('modal').open && $('modal').classList.contains('detail') && !$('confirmation').open) {
+    if (!event.ctrlKey && !event.metaKey && !event.altKey &&
+        !event.target.matches('input,textarea,select,[contenteditable]')) {
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        run(() => stepDetail(-1));
+        return;
+      }
+      if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        run(() => stepDetail(1));
+        return;
+      }
+    }
+  }
   if (document.querySelector('dialog[open]')) return;
   if (event.key === 'Escape' && !$('scrim').hidden) { drawer(); $('menu').focus(); }
   if (event.key === '/' && !$('search-field').hidden && !event.ctrlKey && !event.metaKey &&
@@ -682,19 +785,91 @@ function renderStats() {
 }
 
 // Gallery and object actions
+function syncViewButtons() {
+  for (const btn of $('view-switch').querySelectorAll('[data-gallery-view]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.galleryView === galleryView));
+  }
+}
+syncViewButtons();
+$('view-switch').addEventListener('click', event => {
+  const btn = event.target.closest('[data-gallery-view]');
+  if (!btn) return;
+  const next = btn.dataset.galleryView;
+  if (next !== 'grid' && next !== 'list') return;
+  if (next === galleryView) return;
+  galleryView = next;
+  try { localStorage.setItem(viewModeKey, galleryView); } catch {}
+  syncViewButtons();
+  if (view === 'gallery' && currentItems.length) renderGalleryItems();
+});
+$('page-size').addEventListener('change', () => {
+  const next = Number($('page-size').value);
+  if (!pageSizeOptions.includes(next) || next === pageSize) return;
+  pageSize = next;
+  try { localStorage.setItem(pageSizeKey, String(pageSize)); } catch {}
+  if (view === 'gallery') {
+    resetGalleryPaging(1);
+    if (!$('search').value.trim()) syncGalleryHash(group, 1, false);
+    run(() => loadGallery());
+  }
+});
+
 function updateSelection() {
   $('selection').hidden = !selected.size;
   $('selected').textContent = `已选 ${selected.size} 项`;
+  const pageSelectedCount = currentItems.filter(it => selected.has(it.key)).length;
+  const allSelected = currentItems.length > 0 && pageSelectedCount === currentItems.length;
+  $('select-page').hidden = !currentItems.length || allSelected;
+  const master = $('select-all-page');
+  if (master) {
+    master.checked = allSelected;
+    master.indeterminate = pageSelectedCount > 0 && !allSelected;
+  }
+}
+function toggleSelectPage(selectAll) {
+  let capped = false;
+  if (selectAll) {
+    for (const item of currentItems) {
+      if (selected.has(item.key)) continue;
+      if (selected.size >= 200) { capped = true; break; }
+      selected.add(item.key);
+    }
+  } else {
+    for (const item of currentItems) selected.delete(item.key);
+  }
+  for (const input of $('grid').querySelectorAll('input.item-check')) {
+    input.checked = selected.has(input.dataset.key);
+  }
+  updateSelection();
+  if (capped) notice('每批最多删除 200 个文件。', true);
 }
 function clearSelection() {
   selected.clear();
-  for (const input of $('grid').querySelectorAll(':checked')) input.checked = false;
+  for (const input of $('grid').querySelectorAll('input[type="checkbox"]')) {
+    input.checked = false;
+    input.indeterminate = false;
+  }
   updateSelection();
 }
+$('select-page').addEventListener('click', () => toggleSelectPage(true));
 $('clear').addEventListener('click', clearSelection);
-function refreshObjects() {
-  if (view === 'gallery') run(() => loadGallery());
+function refreshObjects(resetPage = false) {
+  if (view === 'gallery') {
+    if (resetPage && (currentPage !== 1 || galleryMode === 'cursor')) {
+      resetGalleryPaging(1);
+      if (!$('search').value.trim()) syncGalleryHash(group, 1, false);
+    }
+    run(() => loadGallery({ fresh: true }));
+  }
   run(() => loadStats(true));
+}
+function askDeleteObject(item, onDeleted) {
+  confirmAction('删除文件', `确定永久删除“${item.key}”？`, '删除', async () => {
+    await api(objectPath(item.key), 'DELETE');
+    if (onDeleted) onDeleted();
+    refreshObjects();
+    notice('文件已删除');
+  });
 }
 $('batch-delete').addEventListener('click', () => {
   const keys = [...selected];
@@ -704,15 +879,17 @@ $('batch-delete').addEventListener('click', () => {
     notice(`已删除 ${res.count} 个文件`);
   });
 });
-function preview(item, dimensions) {
-  const host = el(dimensions ? 'div' : 'button', 'preview');
+function preview(item, dimensions, compact = false) {
+  const host = el(dimensions ? 'div' : 'button', compact ? 'preview thumb' : 'preview');
   if (!dimensions) {
     host.type = 'button';
     host.setAttribute('aria-label', '查看详情 ' + item.key);
     host.addEventListener('click', () => details(item));
   }
   function placeholder(text) {
-    host.replaceChildren(el('div', 'placeholder', icon('file'), text));
+    host.replaceChildren(compact
+      ? el('div', 'placeholder', icon('file'))
+      : el('div', 'placeholder', icon('file'), text));
   }
   if (item.contentType.startsWith('video/')) {
     const video = el('video');
@@ -723,8 +900,10 @@ function preview(item, dimensions) {
     } else {
       video.muted = true;
       video.loop = true;
-      host.addEventListener('mouseenter', () => { video.play().catch(() => {}); });
-      host.addEventListener('mouseleave', () => { video.pause(); try { video.currentTime = 0; } catch {} });
+      if (!compact) {
+        host.addEventListener('mouseenter', () => { video.play().catch(() => {}); });
+        host.addEventListener('mouseleave', () => { video.pause(); try { video.currentTime = 0; } catch {} });
+      }
     }
     video.addEventListener('loadedmetadata', () => {
       if (dimensions) {
@@ -764,10 +943,11 @@ function flags(item) {
   return status;
 }
 const fileName = item => item.originalName || item.key.split('/').pop();
-function tile(item) {
-  const card = el('article', 'card tile', preview(item));
-  const check = el('input');
+function makeItemCheckbox(item) {
+  const check = el('input', 'item-check');
   check.type = 'checkbox';
+  check.dataset.key = item.key;
+  check.checked = selected.has(item.key);
   check.setAttribute('aria-label', '选择 ' + item.key);
   check.addEventListener('change', () => {
     if (check.checked && selected.size >= 200) {
@@ -779,7 +959,11 @@ function tile(item) {
     else selected.delete(item.key);
     updateSelection();
   });
-  card.append(check);
+  return check;
+}
+function tile(item) {
+  const card = el('article', 'card tile', preview(item));
+  card.append(makeItemCheckbox(item));
   const status = flags(item);
   status.className = 'flags';
   const name = button(fileName(item), () => details(item), 'clip');
@@ -793,47 +977,325 @@ function tile(item) {
       button('查看详情', () => details(item), 'icon', 'external'))));
   return card;
 }
-async function loadGallery(more = false) {
+function mediaRow(item) {
+  const nameBtn = button(fileName(item), () => details(item), 'clip media-name');
+  nameBtn.title = fileName(item);
+  const status = flags(item);
+  status.className = 'media-badges';
+  const nameRow = el('div', 'media-name-row', nameBtn);
+  if (status.childElementCount) nameRow.append(status);
+
+  const keyEl = el('small', 'clip media-key', item.key);
+  keyEl.title = item.key;
+  const mobileMeta = el('small', 'clip media-mobile-meta', `${bytes(item.size)} · ${shortDate(item.uploaded)}`);
+
+  const groupBtn = button(item.group, () => chooseGroup(item.group), 'clip text-link media-group-btn');
+  groupBtn.title = '筛选分组 ' + item.group;
+
+  const timeCell = el('div', 'media-time', el('span', '', shortDate(item.uploaded)), el('small', 'clip', item.owner));
+  timeCell.title = `${date(item.uploaded)} · ${item.owner}`;
+
+  const actions = el('div', 'media-actions',
+    button('复制直链', () => copy(item.url), 'icon', 'link'),
+    button(item.contentType.startsWith('video/') ? '复制 PR 视频标签' : '复制 Markdown', () => copy(mediaMarkdown(item)), 'icon', 'md'),
+    button('查看详情', () => details(item), 'icon detail-trigger', 'external'),
+    button('删除文件', () => askDeleteObject(item), 'icon danger', 'trash'));
+
+  return el('article', 'media-row',
+    makeItemCheckbox(item),
+    preview(item, null, true),
+    el('div', 'media-main', nameRow, keyEl, mobileMeta),
+    el('div', 'media-group', groupBtn),
+    el('div', 'media-size', bytes(item.size)),
+    timeCell,
+    actions);
+}
+function renderGalleryItems() {
+  const grid = $('grid');
+  const isList = galleryView === 'list';
+  grid.classList.toggle('list-view', isList);
+  if (!isList) {
+    grid.replaceChildren(...currentItems.map(tile));
+    updateSelection();
+    return;
+  }
+  const selectAll = el('input');
+  selectAll.type = 'checkbox';
+  selectAll.id = 'select-all-page';
+  selectAll.setAttribute('aria-label', '全选本页');
+  selectAll.addEventListener('change', () => toggleSelectPage(selectAll.checked));
+
+  const head = el('div', 'media-list-head',
+    selectAll,
+    el('span', 'col-file', '文件'),
+    el('span', 'col-group', '分组'),
+    el('span', 'col-size', '大小'),
+    el('span', 'col-time', '上传时间'),
+    el('span', 'col-actions', '操作'));
+
+  grid.replaceChildren(el('div', 'card media-list', head, ...currentItems.map(mediaRow)));
+  updateSelection();
+}
+function buildPageTokens(page, total) {
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const pages = new Set([1, total, page - 1, page, page + 1]);
+  if (page <= 3) { pages.add(2); pages.add(3); pages.add(4); }
+  if (page >= total - 2) { pages.add(total - 3); pages.add(total - 2); pages.add(total - 1); }
+  const sorted = [...pages].filter(p => p >= 1 && p <= total).sort((a, b) => a - b);
+  const tokens = [];
+  for (let i = 0; i < sorted.length; i++) {
+    if (i > 0 && sorted[i] - sorted[i - 1] > 1) tokens.push('…');
+    tokens.push(sorted[i]);
+  }
+  return tokens;
+}
+function renderPagination() {
+  const host = $('pagination');
+  if (galleryMode === 'cursor') {
+    if (!currentItems.length && currentPage <= 1 && !cursorNext && !cursorFromTruncation) {
+      host.hidden = true;
+      return;
+    }
+    host.hidden = false;
+    const prefixText = cursorFromTruncation ? '游标续读 · ' : '';
+    $('pager-summary').textContent = currentItems.length
+      ? `${prefixText}第 ${number(currentPage)} 页（本页 ${number(currentItems.length)} 项）`
+      : `${prefixText}第 ${number(currentPage)} 页（本批无匹配）`;
+
+    const prevBtn = el('button', 'button pager-step', icon('left'), el('span', 'pager-step-label', '上一页'));
+    prevBtn.type = 'button';
+    prevBtn.disabled = currentPage <= 1;
+    prevBtn.addEventListener('click', () => run(() => goToPage(currentPage - 1), prevBtn));
+
+    const nextBtn = el('button', 'button pager-step', el('span', 'pager-step-label', '下一页'), icon('right'));
+    nextBtn.type = 'button';
+    nextBtn.disabled = !cursorNext;
+    nextBtn.addEventListener('click', () => run(() => goToPage(currentPage + 1), nextBtn));
+
+    const label = el('span', 'pager-cursor-label', `第 ${number(currentPage)} 页`);
+    const controls = [prevBtn, label, nextBtn];
+    if (cursorFromTruncation) {
+      const backBtn = button('返回按页浏览', () => {
+        resetGalleryPaging(1);
+        if (!$('search').value.trim()) syncGalleryHash(group, 1, false);
+        return loadGallery();
+      }, 'button subtle pager-extra');
+      controls.unshift(backBtn);
+    }
+    $('pager-nav').replaceChildren(...controls);
+    return;
+  }
+
+  if (totalItems <= 0 && !(galleryTruncated && cursorNext)) {
+    host.hidden = true;
+    return;
+  }
+  host.hidden = false;
+  const start = (currentPage - 1) * pageSize + 1;
+  const end = start + currentItems.length - 1;
+  const suffix = galleryTruncated ? '+' : '';
+  const truncHint = galleryTruncated ? '（仅展示部分扫描结果）' : '';
+  $('pager-summary').textContent = currentItems.length
+    ? `第 ${number(start)}–${number(end)} 项，共 ${number(totalItems)}${suffix} 项${truncHint}`
+    : `共 ${number(totalItems)}${suffix} 项${truncHint}`;
+
+  const prevBtn = el('button', 'button pager-step', icon('left'), el('span', 'pager-step-label', '上一页'));
+  prevBtn.type = 'button';
+  prevBtn.disabled = currentPage <= 1;
+  prevBtn.addEventListener('click', () => run(() => goToPage(currentPage - 1), prevBtn));
+
+  const nextBtn = el('button', 'button pager-step', el('span', 'pager-step-label', '下一页'), icon('right'));
+  nextBtn.type = 'button';
+  nextBtn.disabled = currentPage >= totalPages;
+  nextBtn.addEventListener('click', () => run(() => goToPage(currentPage + 1), nextBtn));
+
+  const pagesWrap = el('div', 'row pager-pages');
+  for (const token of buildPageTokens(currentPage, totalPages)) {
+    if (token === '…') {
+      const ell = el('span', 'pager-ellipsis', '…');
+      ell.setAttribute('aria-hidden', 'true');
+      pagesWrap.append(ell);
+      continue;
+    }
+    const isActive = token === currentPage;
+    const pBtn = el('button', 'button pager-num' + (isActive ? ' active' : ''), String(token));
+    pBtn.type = 'button';
+    if (isActive) pBtn.setAttribute('aria-current', 'page');
+    else pBtn.addEventListener('click', () => run(() => goToPage(token), pBtn));
+    pagesWrap.append(pBtn);
+  }
+
+  const compact = el('span', 'pager-compact', `${currentPage} / ${totalPages}`);
+  const navChildren = [prevBtn, pagesWrap, compact, nextBtn];
+  if (galleryTruncated && cursorNext) {
+    navChildren.push(button('继续浏览后续', () => continueWithCursor(cursorNext), 'button pager-extra'));
+  }
+  $('pager-nav').replaceChildren(...navChildren);
+}
+async function continueWithCursor(startCursor) {
+  if (!startCursor) return false;
+  return loadGallery({
+    mode: 'cursor',
+    targetPage: 1,
+    targetCursor: startCursor,
+    fromTruncation: true,
+  });
+}
+async function goToPage(targetPage, { pushHistory = true, preserveOnError = false, guard = null } = {}) {
+  if (galleryMode === 'cursor') {
+    if (targetPage < 1) return false;
+    if (targetPage === currentPage) return false;
+    let targetCursor;
+    if (targetPage === currentPage + 1) {
+      if (!cursorNext) return false;
+      targetCursor = cursorNext;
+    } else if (targetPage - 1 < cursorHistory.length) {
+      targetCursor = cursorHistory[targetPage - 1];
+    } else {
+      return false;
+    }
+    return loadGallery({
+      mode: 'cursor',
+      targetPage,
+      targetCursor,
+      fromTruncation: cursorFromTruncation,
+      preserveOnError,
+      guard,
+    });
+  }
+  const next = Math.max(1, Math.min(targetPage, totalPages));
+  if (next === currentPage) return false;
+  return loadGallery({
+    mode: 'page',
+    targetPage: next,
+    pushHistory,
+    preserveOnError,
+    guard,
+  });
+}
+async function loadGallery({
+  fresh = false,
+  mode = galleryMode,
+  targetPage = currentPage,
+  targetCursor = undefined,
+  fromTruncation = cursorFromTruncation,
+  pushHistory = false,
+  preserveOnError = false,
+  guard = null,
+} = {}) {
   const version = ++listVersion;
   const grid = $('grid');
   const query = $('search').value.trim();
   $('group-name').textContent = group || '全部图片';
-  $('more').hidden = true;
-  if (!more) {
+  if (!preserveOnError) {
     clearSelection();
-    cursor = null;
+    currentItems = [];
+    grid.classList.remove('list-view');
     grid.replaceChildren(empty('正在加载…'));
     $('gallery-count').hidden = true;
+    $('pagination').hidden = true;
     $('workspace').scrollTop = 0;
   }
+
   const params = new URLSearchParams();
+  params.set('limit', String(pageSize));
   if (query) params.set('q', query);
   if (group) params.set('group', group);
-  if (more && cursor) params.set('cursor', cursor);
+  if (mode === 'cursor') {
+    const reqCursor = targetCursor !== undefined ? targetCursor : cursorHistory[targetPage - 1];
+    if (reqCursor) params.set('cursor', reqCursor);
+  } else {
+    params.set('page', String(targetPage));
+    if (fresh) params.set('fresh', '1');
+  }
+
   try {
-    const res = await api('/objects' + (params.size ? '?' + params : ''));
-    if (version !== listVersion) return;
-    if (!more) grid.replaceChildren();
-    grid.querySelector('.empty')?.remove();
-    grid.append(...res.items.map(tile));
-    cursor = res.nextCursor;
-    $('more').hidden = !cursor;
-    const count = grid.childElementCount;
-    $('gallery-count').textContent = number(count) + (cursor ? '+' : '');
-    $('gallery-count').hidden = false;
-    if (!count) {
-      const state = query || cursor ? empty('未找到匹配的文件', cursor ? '可加载下一页继续查找。' : '换个关键词试试。') :
-        empty(group ? '分组内暂无图片' : '图库还是空的', '选择图片、拖入文件或粘贴剪贴板中的图片。');
-      if (!query && !cursor) state.append(button('选择图片', () => $('files').click(), 'button', 'plus'));
-      grid.append(state);
+    const res = await api('/objects?' + params);
+    if (version !== listVersion || (guard && !guard())) return false;
+
+    if (preserveOnError) {
+      clearSelection();
+      $('workspace').scrollTop = 0;
     }
+
+    const isLegacyCursor = mode === 'page' && typeof res.totalPages !== 'number';
+    if (mode === 'cursor' || isLegacyCursor) {
+      galleryMode = 'cursor';
+      cursorFromTruncation = isLegacyCursor ? false : Boolean(fromTruncation);
+      currentPage = isLegacyCursor ? 1 : targetPage;
+      const usedCursor = isLegacyCursor ? null : (targetCursor !== undefined ? targetCursor : (cursorHistory[currentPage - 1] ?? null));
+      if (isLegacyCursor) {
+        cursorHistory = [null];
+      } else if (cursorFromTruncation && currentPage === 1 && targetCursor) {
+        cursorHistory = [usedCursor];
+      } else {
+        cursorHistory[currentPage - 1] = usedCursor;
+      }
+      cursorNext = res.nextCursor || null;
+      currentItems = res.items;
+      totalItems = res.items.length;
+      totalPages = cursorNext ? currentPage + 1 : currentPage;
+      galleryTruncated = Boolean(cursorNext);
+
+      $('gallery-count').textContent = currentPage === 1 && !cursorFromTruncation
+        ? number(currentItems.length) + (cursorNext ? '+' : '')
+        : `第 ${number(currentPage)} 页`;
+      $('gallery-count').hidden = false;
+    } else {
+      galleryMode = 'page';
+      cursorFromTruncation = false;
+      cursorHistory = [null];
+      currentItems = res.items;
+      currentPage = res.page ?? targetPage;
+      totalPages = res.totalPages ?? 1;
+      totalItems = res.total ?? res.items.length;
+      galleryTruncated = Boolean(res.truncated);
+      cursorNext = galleryTruncated ? (res.nextCursor || null) : null;
+      if (!query) syncGalleryHash(group, currentPage, pushHistory);
+
+      $('gallery-count').textContent = number(totalItems) + (galleryTruncated ? '+' : '');
+      $('gallery-count').hidden = false;
+    }
+
+    if (!currentItems.length) {
+      grid.classList.remove('list-view');
+      let state;
+      if (query && cursorNext) {
+        state = empty('当前批次未找到匹配的文件', '仓库文件较多，可继续检索后续批次。');
+        state.append(button(
+          galleryMode === 'page' ? '继续检索后续文件' : '继续下一页搜索',
+          () => galleryMode === 'page' ? continueWithCursor(cursorNext) : goToPage(currentPage + 1),
+          'button',
+        ));
+      } else if (query) {
+        state = empty('未找到匹配的文件', '换个关键词试试。');
+      } else {
+        state = empty(group ? '分组内暂无图片' : '图库还是空的', '选择图片、拖入文件或粘贴剪贴板中的图片。');
+        state.append(button('选择图片', () => $('files').click(), 'button', 'plus'));
+      }
+      grid.replaceChildren(state);
+      renderPagination();
+      syncDetailModalNav();
+      return true;
+    }
+
+    renderGalleryItems();
+    renderPagination();
+    syncDetailModalNav();
+    return true;
   } catch (err) {
-    if (version !== listVersion || err.name === 'AbortError') return;
-    if (!more) grid.replaceChildren(empty('无法打开图库', err.message));
-    else { $('more').hidden = false; throw err; }
+    if (version !== listVersion || err.name === 'AbortError' || (guard && !guard())) return false;
+    if (preserveOnError) {
+      notice(err.message, true);
+      return false;
+    }
+    grid.classList.remove('list-view');
+    grid.replaceChildren(empty('无法打开图库', err.message));
+    $('pagination').hidden = true;
+    syncDetailModalNav();
+    return false;
   }
 }
-$('more').addEventListener('click', () => run(() => loadGallery(true), $('more')));
 
 function imageMarkup(item) {
   const escape = text => text.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -929,6 +1391,8 @@ function details(item) {
 
   async function patch(data) {
     const { object } = await api(objectPath(item.key), 'PATCH', data);
+    const idx = currentItems.findIndex(x => x.key === item.key);
+    if (idx >= 0) currentItems[idx] = object;
     if (panel.isConnected && $('modal').open) details(object);
     refreshObjects();
     notice('文件已更新');
@@ -948,20 +1412,83 @@ function details(item) {
     button(item.visibility === 'private' ? '设为公开' : '设为私有',
       () => patch({ visibility: item.visibility === 'private' ? 'public' : 'private' })),
     button(item.disabled ? '启用外链' : '禁用外链', () => patch({ disabled: !item.disabled })),
-    button('删除', () => confirmAction('删除文件', `确定永久删除“${item.key}”？`, '删除', async () => {
-      await api(objectPath(item.key), 'DELETE');
-      $('modal').close();
-      refreshObjects();
-      notice('文件已删除');
-    }), 'button danger push', 'trash')));
+    button('删除', () => askDeleteObject(item, () => $('modal').close()), 'button danger push', 'trash')));
 
   const panel = el('div', 'detail-panel', copySection, shareSection, meta, manageSection);
   const stateBadges = flags(item);
   if (item.effectiveVisibility !== 'private') stateBadges.prepend(badge('公开', 'good'));
 
+  detailVersion++;
+  activeDetailKey = item.key;
+  const navTools = buildDetailNavTools(item.key);
+
   const content = document.createDocumentFragment();
   content.append(preview(item, dimensions), panel);
-  modal(fileName(item), content, 'detail', stateBadges);
+  modal(fileName(item), content, 'detail', stateBadges, navTools);
+}
+function buildDetailNavTools(key) {
+  const idx = currentItems.findIndex(x => x.key === key);
+  if (idx < 0) return null;
+  const canPrev = idx > 0 || currentPage > 1;
+  const canNext = idx < currentItems.length - 1 || hasNextPage();
+  if (!canPrev && !canNext) return null;
+
+  const counterText = galleryMode === 'cursor'
+    ? `第 ${number(currentPage)} 页 · ${idx + 1} / ${currentItems.length}`
+    : `${number((currentPage - 1) * pageSize + idx + 1)} / ${number(totalItems)}${galleryTruncated ? '+' : ''}`;
+  const prevBtn = button('上一张 (←)', () => stepDetail(-1), 'icon', 'left');
+  const nextBtn = button('下一张 (→)', () => stepDetail(1), 'icon', 'right');
+  prevBtn.disabled = !canPrev;
+  nextBtn.disabled = !canNext;
+
+  const frag = document.createDocumentFragment();
+  frag.append(el('span', 'modal-counter', counterText), prevBtn, nextBtn);
+  return frag;
+}
+function syncDetailModalNav() {
+  if (!$('modal').open || !$('modal').classList.contains('detail') || !activeDetailKey) return;
+  const toolsEl = $('modal-tools');
+  const navTools = buildDetailNavTools(activeDetailKey);
+  if (navTools) {
+    toolsEl.replaceChildren(navTools);
+    toolsEl.hidden = false;
+  } else {
+    toolsEl.replaceChildren();
+    toolsEl.hidden = true;
+  }
+}
+async function stepDetail(delta) {
+  if (!activeDetailKey || steppingDetailVersion === detailVersion) return;
+  const idx = currentItems.findIndex(x => x.key === activeDetailKey);
+  if (idx < 0) return;
+  const nextIdx = idx + delta;
+  if (nextIdx >= 0 && nextIdx < currentItems.length) {
+    details(currentItems[nextIdx]);
+    return;
+  }
+  const targetPage = currentPage + (delta > 0 ? 1 : -1);
+  if (delta < 0 && currentPage <= 1) return;
+  if (delta > 0 && !hasNextPage()) return;
+  const reqDetailVersion = detailVersion;
+  steppingDetailVersion = reqDetailVersion;
+  try {
+    const ok = await goToPage(targetPage, {
+      pushHistory: true,
+      preserveOnError: true,
+      guard: () => detailVersion === reqDetailVersion && $('modal').open && $('modal').classList.contains('detail'),
+    });
+    if (!ok || detailVersion !== reqDetailVersion || !$('modal').open || !$('modal').classList.contains('detail')) {
+      return;
+    }
+    if (currentItems.length) {
+      details(delta > 0 ? currentItems[0] : currentItems[currentItems.length - 1]);
+    } else {
+      $('modal').close();
+      notice(cursorNext ? '当前批次无匹配结果，请点击页面中的「继续下一页搜索」' : '已到列表末尾');
+    }
+  } finally {
+    if (steppingDetailVersion === reqDetailVersion) steppingDetailVersion = 0;
+  }
 }
 
 // The file picker, page drop and clipboard share one upload queue.
@@ -1108,7 +1635,7 @@ submit(uploadForm, async form => {
         entry.error = err.message;
       }
     }
-    if (successful) refreshObjects();
+    if (successful) refreshObjects(true);
     const failed = queue.filter(e => !e.done).length;
     if (!failed && queue.length === 1 && lastDone) {
       let autoCopied = false;

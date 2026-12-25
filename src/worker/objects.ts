@@ -44,14 +44,125 @@ import {
   type WorkerEnv,
 } from './env.js';
 import { createShortLinkInternal } from './links.js';
-import { computePrefixBytes, invalidateStatsCache } from './stats.js';
+import { computePrefixBytes, getCacheEpoch, invalidateStatsCache } from './stats.js';
+
+interface CachedListedObject {
+  key: string;
+  size: number;
+  etag: string;
+  httpEtag?: string;
+  uploaded: Date;
+  httpMetadata?: R2HTTPMetadata;
+  customMetadata?: Record<string, string>;
+}
+
+interface ObjectListCacheEntry {
+  bucket: R2Bucket;
+  epoch: number;
+  objects: CachedListedObject[];
+  truncated: boolean;
+  nextCursor: string | null;
+  expiresAt: number;
+}
+
+const OBJECT_LIST_CACHE_TTL_MS = 15_000;
+const MAX_OBJECT_LIST_CACHE_SCOPES = 6;
+const MAX_OBJECT_LIST_CACHE_ITEMS = 10_000;
+const MAX_PAGE_SCAN_BATCHES = 20;
+
+const objectListCache = new Map<string, ObjectListCacheEntry>();
+
+async function listAllObjectsForPrefix(
+  bucket: R2Bucket,
+  effectivePrefix: string,
+  forceFresh = false,
+): Promise<{ objects: CachedListedObject[]; truncated: boolean; nextCursor: string | null }> {
+  const now = Date.now();
+  const epoch = getCacheEpoch();
+  const cached = objectListCache.get(effectivePrefix);
+  if (
+    !forceFresh &&
+    cached &&
+    cached.bucket === bucket &&
+    cached.epoch === epoch &&
+    cached.expiresAt > now
+  ) {
+    return {
+      objects: cached.objects,
+      truncated: cached.truncated,
+      nextCursor: cached.nextCursor,
+    };
+  }
+
+  const objects: CachedListedObject[] = [];
+  let cursor: string | undefined;
+  let truncated = false;
+  let scanNextCursor: string | null = null;
+
+  for (let batch = 0; batch < MAX_PAGE_SCAN_BATCHES; batch++) {
+    const listed = await bucket.list({
+      prefix: effectivePrefix || undefined,
+      limit: 1000,
+      cursor,
+      include: ['httpMetadata', 'customMetadata'],
+    } as R2ListOptions);
+
+    for (const obj of listed.objects) {
+      if (obj.key.startsWith(INTERNAL_PREFIX)) continue;
+      objects.push({
+        key: obj.key,
+        size: obj.size,
+        etag: obj.etag,
+        httpEtag: obj.httpEtag,
+        uploaded: obj.uploaded,
+        httpMetadata: obj.httpMetadata,
+        customMetadata: obj.customMetadata,
+      });
+    }
+
+    if (!listed.truncated) {
+      break;
+    }
+    cursor = listed.cursor;
+    if (batch === MAX_PAGE_SCAN_BATCHES - 1) {
+      truncated = true;
+      scanNextCursor = listed.cursor || null;
+    }
+  }
+
+  // 全局按最新上传时间降序，时间相同时按键名倒序保持分页稳定
+  objects.sort((a, b) => b.uploaded.getTime() - a.uploaded.getTime() || b.key.localeCompare(a.key));
+
+  if (objects.length <= MAX_OBJECT_LIST_CACHE_ITEMS) {
+    if (objectListCache.has(effectivePrefix)) {
+      objectListCache.delete(effectivePrefix);
+    } else if (objectListCache.size >= MAX_OBJECT_LIST_CACHE_SCOPES) {
+      const oldestKey = objectListCache.keys().next().value;
+      if (oldestKey !== undefined) objectListCache.delete(oldestKey);
+    }
+    objectListCache.set(effectivePrefix, {
+      bucket,
+      epoch,
+      objects,
+      truncated,
+      nextCursor: scanNextCursor,
+      expiresAt: Date.now() + OBJECT_LIST_CACHE_TTL_MS,
+    });
+  } else {
+    objectListCache.delete(effectivePrefix);
+  }
+
+  return { objects, truncated, nextCursor: scanNextCursor };
+}
 
 function escapeMarkdownAlt(name: string): string {
   return name.replace(/[\[\]\r\n]/g, '');
 }
 
 async function toObjectItem(
-  obj: R2Object,
+  obj: Pick<R2Object, 'key' | 'size' | 'etag' | 'uploaded' | 'httpMetadata' | 'customMetadata'> & {
+    httpEtag?: string;
+  },
   baseUrl: string,
   policy: PolicyConfig,
   signingSecret?: string,
@@ -605,6 +716,54 @@ export async function handleListObjects(
 
   const baseUrl = resolvePublicBaseUrl(request, env, policy);
   const signingSecret = await resolveSigningSecret(env);
+
+  // 页码分页模式：传入 page 时优先启用（全局按上传时间降序、精确总数与随机翻页）；
+  // 若当前前缀超过单次扫描上限（20,000 对象），truncated=true 且返回 nextCursor 供游标续读后续对象。
+  if (url.searchParams.has('page')) {
+    const rawPage = Number(url.searchParams.get('page'));
+    const requestedPage = Math.max(1, Number.isFinite(rawPage) ? Math.floor(rawPage) : 1);
+    const forceFresh = url.searchParams.get('fresh') === '1';
+
+    const { objects, truncated, nextCursor: scanNextCursor } = await listAllObjectsForPrefix(
+      env.BUCKET,
+      effectivePrefix,
+      forceFresh,
+    );
+
+    const filtered = objects.filter((obj) => {
+      if (actor.role === 'admin' && group === 'default' && obj.key.includes('/')) return false;
+      if (query) {
+        const orig = decodeMetadataValue(obj.customMetadata?.original_name) || '';
+        const hay = `${obj.key} ${orig} ${obj.customMetadata?.owner || ''}`.toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const page = Math.min(requestedPage, totalPages);
+    const start = (page - 1) * limit;
+    const pageSlice = filtered.slice(start, start + limit);
+
+    const items = await Promise.all(
+      pageSlice.map((obj) => toObjectItem(obj, baseUrl, policy, signingSecret)),
+    );
+
+    return jsonResponse(request, {
+      ok: true,
+      items,
+      page,
+      limit,
+      total,
+      totalPages,
+      hasPrev: page > 1,
+      hasNext: page < totalPages,
+      truncated,
+      nextCursor: truncated ? scanNextCursor : null,
+      count: items.length,
+    });
+  }
 
   const collected: R2Object[] = [];
   let cursor = cursorParam;

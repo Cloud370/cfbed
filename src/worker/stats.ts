@@ -46,8 +46,14 @@ interface StatsCacheEntry {
 }
 
 const statsCache = new Map<string, StatsCacheEntry>();
+let cacheEpoch = 0;
+
+export function getCacheEpoch(): number {
+  return cacheEpoch;
+}
 
 export function invalidateStatsCache(): void {
+  cacheEpoch++;
   statsCache.clear();
 }
 

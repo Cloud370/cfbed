@@ -32,6 +32,10 @@
     <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
     <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-left" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></symbol>
     <symbol id="i-external" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
     <symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5m-1-8h12m-5-5 5 5-5 5"/></symbol>
     <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-1v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1v14"/></symbol>
@@ -142,15 +146,38 @@
         </div>
         <div class="row section-head">
           <h2 class="clip" id="group-name"></h2><span id="gallery-count" class="badge"></span>
-          <small class="push" id="upload-hint">拖入图片 / GIF / MP4 或粘贴上传</small>
+          <div class="row push gallery-tools">
+            <small id="upload-hint">拖入图片 / GIF / MP4 或粘贴上传</small>
+            <div id="view-switch" class="icon-switch" role="group" aria-label="图库视图">
+              <button type="button" data-gallery-view="grid" title="网格视图" aria-label="网格视图" aria-pressed="true"><svg><use href="#i-grid"/></svg></button>
+              <button type="button" data-gallery-view="list" title="列表视图" aria-label="列表视图" aria-pressed="false"><svg><use href="#i-list"/></svg></button>
+            </div>
+          </div>
         </div>
         <div id="selection" class="row" hidden>
           <strong id="selected"></strong>
-          <button id="clear" class="push button subtle">取消选择</button>
-          <button id="batch-delete" class="button danger"><svg><use href="#i-trash"/></svg>批量删除</button>
+          <div class="row push selection-actions">
+            <button id="select-page" class="button subtle">全选本页</button>
+            <button id="clear" class="button subtle">取消选择</button>
+            <button id="batch-delete" class="button danger"><svg><use href="#i-trash"/></svg>批量删除</button>
+          </div>
         </div>
         <div id="grid"></div>
-        <button id="more" class="button" hidden>加载更多<svg><use href="#i-down"/></svg></button>
+        <div id="pagination" class="row" hidden>
+          <div class="row pager-meta">
+            <span id="pager-summary" class="muted"></span>
+            <label class="row pager-size">
+              <span>每页</span>
+              <select id="page-size" aria-label="每页显示数量">
+                <option value="12">12 项</option>
+                <option value="24" selected>24 项</option>
+                <option value="48">48 项</option>
+                <option value="100">100 项</option>
+              </select>
+            </label>
+          </div>
+          <div id="pager-nav" class="row push" role="navigation" aria-label="分页导航"></div>
+        </div>
       </section>
       <section id="links" class="stack" hidden>
         <div class="row" id="links-quota-bar" hidden>
@@ -248,7 +275,11 @@
     </form>
   </dialog>
   <dialog id="modal" aria-labelledby="modal-title">
-    <div class="row modal-head"><h2 id="modal-title" class="modal-head-main"></h2><button type="button" class="icon push" data-close aria-label="关闭"><svg><use href="#i-x"/></svg></button></div>
+    <div class="row modal-head">
+      <h2 id="modal-title" class="modal-head-main"></h2>
+      <div id="modal-tools" class="row" hidden></div>
+      <button type="button" class="icon" data-close aria-label="关闭"><svg><use href="#i-x"/></svg></button>
+    </div>
     <div id="modal-body" class="stack"></div>
   </dialog>
   <dialog id="confirmation" aria-labelledby="confirm-title">

@@ -615,4 +615,156 @@ describe('worker end-to-end', () => {
     });
     expect(badUser.status).toBe(400);
   });
+
+  it('supports page-based pagination sorted globally by upload time, search totals, clamping, cache invalidation, and member isolation', async () => {
+    // 故意按逆字母顺序写入多个目录，验证按上传时间全局降序而非按 key 字母分页
+    const keys = [
+      'a/old-1.png',
+      'a/old-2.png',
+      'm/mid-3.png',
+      'root-4.png',
+      'z/new-5.png',
+    ];
+    for (const key of keys) {
+      const res = await call(`/api/upload?key=${encodeURIComponent(key)}`, {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'image/png' },
+        body: `data-${key}`,
+      });
+      expect(res.status).toBe(201);
+    }
+
+    // 第 1 页（每页 2 条）必须拿到最新上传的 z/new-5.png 与 root-4.png
+    const p1Res = await call('/api/objects?page=1&limit=2', { headers: authHeaders() });
+    expect(p1Res.status).toBe(200);
+    const p1 = (await p1Res.json()) as {
+      items: Array<{ key: string }>;
+      page: number;
+      limit: number;
+      total: number;
+      totalPages: number;
+      hasPrev: boolean;
+      hasNext: boolean;
+      truncated: boolean;
+    };
+    expect(p1.page).toBe(1);
+    expect(p1.limit).toBe(2);
+    expect(p1.total).toBe(5);
+    expect(p1.totalPages).toBe(3);
+    expect(p1.hasPrev).toBe(false);
+    expect(p1.hasNext).toBe(true);
+    expect(p1.truncated).toBe(false);
+    expect(p1.items.map((x) => x.key)).toEqual(['z/new-5.png', 'root-4.png']);
+
+    // 第 2 页与第 3 页
+    const p2 = (await (await call('/api/objects?page=2&limit=2', { headers: authHeaders() })).json()) as typeof p1;
+    expect(p2.page).toBe(2);
+    expect(p2.hasPrev).toBe(true);
+    expect(p2.hasNext).toBe(true);
+    expect(p2.items.map((x) => x.key)).toEqual(['m/mid-3.png', 'a/old-2.png']);
+
+    const p3 = (await (await call('/api/objects?page=3&limit=2', { headers: authHeaders() })).json()) as typeof p1;
+    expect(p3.page).toBe(3);
+    expect(p3.hasPrev).toBe(true);
+    expect(p3.hasNext).toBe(false);
+    expect(p3.items.map((x) => x.key)).toEqual(['a/old-1.png']);
+
+    // 页码越界自动收敛到末页
+    const clamped = (await (await call('/api/objects?page=99&limit=2', { headers: authHeaders() })).json()) as typeof p1;
+    expect(clamped.page).toBe(3);
+    expect(clamped.items.map((x) => x.key)).toEqual(['a/old-1.png']);
+
+    // 搜索与 default 根目录筛选的分页总数精确
+    const qRes = (await (await call('/api/objects?page=1&limit=1&q=old', { headers: authHeaders() })).json()) as typeof p1;
+    expect(qRes.total).toBe(2);
+    expect(qRes.totalPages).toBe(2);
+    expect(qRes.items.map((x) => x.key)).toEqual(['a/old-2.png']);
+
+    const defRes = (await (await call('/api/objects?page=1&limit=10&group=default', { headers: authHeaders() })).json()) as typeof p1;
+    expect(defRes.total).toBe(1);
+    expect(defRes.items.map((x) => x.key)).toEqual(['root-4.png']);
+
+    // 删除最后一条记录后，原第 3 页刷新自动缓存失效并回落到第 2 页
+    expect((await call('/api/objects/a/old-1.png', { method: 'DELETE', headers: authHeaders() })).status).toBe(200);
+    const afterDel = (await (await call('/api/objects?page=3&limit=2', { headers: authHeaders() })).json()) as typeof p1;
+    expect(afterDel.total).toBe(4);
+    expect(afterDel.totalPages).toBe(2);
+    expect(afterDel.page).toBe(2);
+    expect(afterDel.items.map((x) => x.key)).toEqual(['m/mid-3.png', 'a/old-2.png']);
+
+    // 协作者使用 page 分页时严格隔离在个人目录内
+    const createUser = await call('/api/users', {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Bob', username: 'bob' }),
+    });
+    const { token: bobToken } = (await createUser.json()) as { token: string };
+    await call('/api/upload?key=first.png', {
+      method: 'POST',
+      headers: { ...authHeaders(bobToken), 'Content-Type': 'image/png' },
+      body: 'bob-1',
+    });
+    await call('/api/upload?key=second.png', {
+      method: 'POST',
+      headers: { ...authHeaders(bobToken), 'Content-Type': 'image/png' },
+      body: 'bob-2',
+    });
+
+    const bobPage = (await (await call('/api/objects?page=1&limit=1', { headers: authHeaders(bobToken) })).json()) as typeof p1;
+    expect(bobPage.total).toBe(2);
+    expect(bobPage.totalPages).toBe(2);
+    expect(bobPage.items.map((x) => x.key)).toEqual(['u/bob/second.png']);
+
+    // page 与 cursor 同传时按文档约定以 page 模式优先
+    const mixedRes = await call('/api/objects?page=1&limit=2&cursor=9999', { headers: authHeaders() });
+    expect(mixedRes.status).toBe(200);
+    const mixed = (await mixedRes.json()) as typeof p1 & { nextCursor: string | null };
+    expect(mixed.page).toBe(1);
+    expect(mixed.total).toBe(6);
+    expect(mixed.totalPages).toBe(3);
+    expect(mixed.hasPrev).toBe(false);
+    expect(mixed.hasNext).toBe(true);
+    expect(mixed.nextCursor).toBeNull();
+  });
+
+  it('returns continuation nextCursor when page scan hits the 20,000-object safety limit', async () => {
+    const baseTime = Date.now() - 30_000_000;
+    const payload = new Uint8Array(1);
+    for (let i = 0; i < 20_001; i++) {
+      const key = `bulk/${String(i).padStart(5, '0')}.png`;
+      bucket.store.set(key, {
+        key,
+        data: payload,
+        etag: `e-${i}`,
+        uploaded: new Date(baseTime + i * 1000),
+        httpMetadata: { contentType: 'image/png' },
+        customMetadata: { visibility: 'public', disabled: '0', owner: 'admin' },
+      });
+    }
+
+    const res = await call('/api/objects?group=bulk&page=1&limit=1', { headers: authHeaders() });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      items: Array<{ key: string }>;
+      total: number;
+      truncated: boolean;
+      nextCursor: string | null;
+    };
+    expect(json.truncated).toBe(true);
+    expect(json.total).toBe(20_000);
+    expect(json.nextCursor).toBeTruthy();
+
+    // 通过返回的 nextCursor 切换游标续读，可以访问到超出 20,000 上限的第 20,001 个对象
+    const contRes = await call(
+      `/api/objects?group=bulk&limit=5&cursor=${encodeURIComponent(json.nextCursor!)}`,
+      { headers: authHeaders() },
+    );
+    expect(contRes.status).toBe(200);
+    const cont = (await contRes.json()) as {
+      items: Array<{ key: string }>;
+      nextCursor: string | null;
+    };
+    expect(cont.items.map((x) => x.key)).toEqual(['bulk/20000.png']);
+    expect(cont.nextCursor).toBeNull();
+  });
 });
