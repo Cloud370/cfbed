@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#fafaf9">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <title>cfbed · 图床管理</title>
+  <script src="/_ui/theme-init.js"></script>
+  <link rel="stylesheet" href="/_ui/app.css">
+  <script type="module" src="/_ui/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="mark" viewBox="0 0 40 40">
+      <rect width="40" height="40" rx="10" fill="#d4542a"/>
+      <rect x=".5" y=".5" width="39" height="39" rx="9.5" fill="none" stroke="#000" stroke-opacity=".08"/>
+      <circle cx="26" cy="13.5" r="3.1" fill="#fff" fill-opacity=".92"/>
+      <path d="M8.5 27.6 15.6 19.4a1.8 1.8 0 0 1 2.7 0l4.4 5 2.4-2.6a1.8 1.8 0 0 1 2.7 0l3.2 3.5V29a2.4 2.4 0 0 1-2.4 2.4H10.9A2.4 2.4 0 0 1 8.5 29Z" fill="#fff"/>
+    </symbol>
+    <symbol id="i-gallery" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m5 20 10-10 6 6"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="m4 16 13-13 4 4-13 13-5 1zM14 6l4 4"/></symbol>
+    <symbol id="i-md" viewBox="0 0 24 24"><rect x="1" y="5" width="22" height="14" rx="3"/><path d="M5 15V9l3 4 3-4v6m6-6v6m-2-2 2 2 2-2"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 14h6"/></symbol>
+    <symbol id="i-stats" viewBox="0 0 24 24"><path d="M4 4v15a1 1 0 0 0 1 1h15M9 15V9m5 6V4m5 11v-4"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="m9.4 4 .5-2h4.2l.5 2 2.5 1.5 2.1-.5 2.1 3.6-1.5 1.5v3.8l1.5 1.5-2.1 3.6-2.1-.5-2.5 1.5-.5 2H9.9l-.5-2-2.5-1.5-2.1.5-2.1-3.6 1.5-1.5v-3.8L2.7 8.6 4.8 5l2.1.5Z"/><circle cx="12" cy="12" r="3.3"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24"><path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5m-1-8h12m-5-5 5 5-5 5"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6c-3-2-6-2-10-1v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1v14"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M2.5 12h19"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.3"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="12" r="5.5"/><path d="M13.5 12H22m-2 0v4m-4-4v3"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="m9.5 14.5 5-5m-7 1-3 3a4.3 4.3 0 0 0 6 6l3-3m-3-9 3-3a4.3 4.3 0 0 1 6 6l-3 3"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 4v5h-5m5 0A8.5 8.5 0 0 0 4 8m0 12v-5h5m-5 0a8.5 8.5 0 0 0 16 1"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6c0 5-4 9-8 11-4-2-8-6-8-11V5Zm-3 9 2.5 2.5 4-4"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14m-9 4v7m4-7v7"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7Zm-10 10 10 5 10-5M2 17l10 5 10-5"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-5-6-5M12 19h8"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 16v-4.5M12 8h.01"/></symbol>
+    <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 2C6.48 2 2 6.58 2 12.26c0 4.54 2.87 8.39 6.84 9.75.5.09.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.3 9.3 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.22 10.22 0 0 0 22 12.26C22 6.58 17.52 2 12 2Z"/></symbol>
+    <symbol id="i-system" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2.5"/><path d="M8 21h8m-4-4v4"/></symbol>
+    <symbol id="i-light" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+    <symbol id="i-dark" viewBox="0 0 24 24"><path d="M20.5 14.1A9 9 0 0 1 9.9 3.5a9 9 0 1 0 10.6 10.6Z"/></symbol>
+  </svg>
+  <aside id="sidebar" aria-label="主导航" hidden>
+    <div class="brand row">
+      <svg class="mark"><use href="#mark"/></svg><strong>cfbed</strong>
+      <button id="close-menu" class="icon mobile push" aria-label="收起菜单"><svg><use href="#i-x"/></svg></button>
+    </div>
+    <div class="nav-scroll">
+      <nav>
+        <a href="#/gallery" data-view="gallery"><svg><use href="#i-gallery"/></svg>图库</a>
+        <a href="#/links" data-view="links"><svg><use href="#i-link"/></svg>短链</a>
+        <a href="#/stats" data-view="stats"><svg><use href="#i-stats"/></svg>统计</a>
+        <a href="#/settings" data-view="settings"><svg><use href="#i-settings"/></svg>设置</a>
+      </nav>
+      <section id="group-nav">
+        <h2 class="row">路径分组<span class="badge" id="group-count"></span></h2>
+        <div id="groups"></div>
+      </section>
+    </div>
+    <a class="docs" id="docs" href="/api.md" target="_blank" rel="noopener noreferrer"><svg><use href="#i-book"/></svg>API 文档<svg class="push"><use href="#i-external"/></svg></a>
+    <div id="capacity"></div>
+    <footer class="row account">
+      <button class="row grow" id="accounts" aria-label="切换或添加账号">
+        <span id="avatar"></span>
+        <span class="grow"><strong id="account-name" class="clip"></strong><small id="role" class="clip"></small></span>
+        <svg><use href="#i-down"/></svg>
+      </button>
+      <button class="icon" id="logout" title="退出并移除此账号" aria-label="退出登录"><svg><use href="#i-logout"/></svg></button>
+    </footer>
+  </aside>
+  <div id="scrim" hidden></div>
+  <main>
+    <header class="row topbar">
+      <button class="icon mobile connected-only" id="menu" aria-label="打开菜单" aria-controls="sidebar" aria-expanded="false"><svg><use href="#i-menu"/></svg></button>
+      <h1 id="heading" class="connected-only"></h1>
+      <label class="row search" id="search-field" hidden>
+        <svg><use href="#i-search"/></svg><input id="search" type="search" autocomplete="off" aria-label="搜索"><kbd>/</kbd>
+      </label>
+      <div class="row push" id="tools">
+        <div id="theme-switch" role="group" aria-label="主题模式">
+          <button data-theme-option="system" title="跟随系统" aria-label="跟随系统"><svg><use href="#i-system"/></svg></button>
+          <button data-theme-option="light" title="浅色" aria-label="浅色"><svg><use href="#i-light"/></svg></button>
+          <button data-theme-option="dark" title="深色" aria-label="深色"><svg><use href="#i-dark"/></svg></button>
+        </div>
+        <button class="icon connected-only" id="refresh" title="刷新" aria-label="刷新"><svg><use href="#i-refresh"/></svg></button>
+        <button class="button primary" id="upload" hidden><svg><use href="#i-upload"/></svg>上传媒体</button>
+      </div>
+    </header>
+    <div id="welcome">
+      <form class="card stack" id="login">
+        <div class="row brand">
+          <svg class="mark"><use href="#mark"/></svg>
+          <h1>cfbed</h1><span>图床管理</span>
+        </div>
+        <div class="notice-banner row" id="cli-login-banner" hidden>
+          <svg><use href="#i-terminal"/></svg>
+          <span>正在授权终端登录，完成登录后即可一键确认。</span>
+        </div>
+        <label>密码 / 密钥
+          <span class="row field"><svg><use href="#i-key"/></svg>
+            <input id="token" type="password" placeholder="输入管理员密码或协作者密钥" required autocomplete="current-password" spellcheck="false">
+          </span>
+        </label>
+        <details id="custom">
+          <summary><svg><use href="#i-down"/></svg>自定义节点地址与名称</summary>
+          <label>节点地址<input id="node-url" type="url" autocomplete="url" placeholder="https://example.com"></label>
+          <label>账号名称<input id="node-name" maxlength="48" placeholder="默认使用节点或协作者名称"></label>
+        </details>
+        <p role="alert" id="login-error"></p>
+        <button class="button primary" id="login-submit">登录<svg><use href="#i-arrow"/></svg></button>
+        <div id="github-login-wrap" class="stack" hidden>
+          <div class="divider"><span>或</span></div>
+          <a class="button github-btn" id="github-login-btn" href="/api/auth/github/start">
+            <svg><use href="#i-github"/></svg>使用 GitHub 协作登录
+          </a>
+          <small class="public-tip">外链默认公开，管理员可查看和管理本站全部文件，请勿上传私密资料。</small>
+        </div>
+        <div id="saved-login" hidden></div>
+        <footer class="row"><svg><use href="#i-shield"/></svg>凭据仅保存在本机浏览器
+          <a class="row push" id="login-docs" href="/api.md" target="_blank" rel="noopener noreferrer">API 文档<svg><use href="#i-external"/></svg></a>
+        </footer>
+      </form>
+    </div>
+    <div id="workspace" hidden>
+      <section id="gallery" hidden>
+        <div class="notice-banner row" id="member-notice" hidden>
+          <svg><use href="#i-info"/></svg>
+          <span>协作提示：外链默认公开，且站点管理员可查看和管理本站全部文件与短链，请勿上传私密或敏感资料。</span>
+        </div>
+        <div class="row section-head">
+          <h2 class="clip" id="group-name"></h2><span id="gallery-count" class="badge"></span>
+          <small class="push" id="upload-hint">拖入图片 / GIF / MP4 或粘贴上传</small>
+        </div>
+        <div id="selection" class="row" hidden>
+          <strong id="selected"></strong>
+          <button id="clear" class="push button subtle">取消选择</button>
+          <button id="batch-delete" class="button danger"><svg><use href="#i-trash"/></svg>批量删除</button>
+        </div>
+        <div id="grid"></div>
+        <button id="more" class="button" hidden>加载更多<svg><use href="#i-down"/></svg></button>
+      </section>
+      <section id="links" class="stack" hidden>
+        <div class="row" id="links-quota-bar" hidden>
+          <span class="badge" id="links-quota-text"></span>
+        </div>
+        <form id="create-link" class="card panel">
+          <label>目标地址<input name="target" placeholder="https://… 或站内图片 Key" required></label>
+          <label>短码<input name="slug" maxlength="64" placeholder="随机生成"></label>
+          <label>有效期<select name="ttl">
+            <option value="">永久</option><option value="1h">1 小时</option><option value="24h">24 小时</option><option value="7d">7 天</option><option value="30d">30 天</option>
+          </select></label>
+          <label>备注<input name="note" maxlength="240" placeholder="可选"></label>
+          <button class="button primary"><svg><use href="#i-plus"/></svg>创建短链</button>
+        </form>
+        <div id="new-link" hidden></div>
+        <div id="link-list"></div>
+      </section>
+      <section id="stats" class="stack" hidden></section>
+      <section id="settings" class="stack" hidden>
+        <form id="policy" class="card panel stack">
+          <h2><svg><use href="#i-globe"/></svg>外链控制</h2>
+          <fieldset class="stack" disabled>
+            <div class="row wrap">
+              <label class="check"><input type="checkbox" role="switch" name="publicAccess">允许公网访问</label>
+              <label class="check"><input type="checkbox" role="switch" name="allowEmptyReferer">允许空 Referer</label>
+            </div>
+            <div class="columns">
+              <label>Referer 白名单<textarea name="allowedReferers" rows="4" placeholder="example.com&#10;*.example.com"></textarea><small>每行一个域名，留空不限制。</small></label>
+              <label>私有路径前缀<textarea name="privatePrefixes" rows="4" placeholder="private/"></textarea><small>每行一个前缀，匹配的文件需签名访问。</small></label>
+              <label>缓存秒数<input name="cacheMaxAge" required type="number" min="0" max="31536000"></label>
+              <label>默认上传分组<input name="defaultGroup" list="suggestions" placeholder="default"></label>
+            </div>
+            <label>自定义公网域名<input name="publicBaseUrl" type="url" placeholder="https://img.example.com"></label>
+            <button class="button primary push">保存策略</button>
+          </fieldset>
+        </form>
+        <section class="card panel stack">
+          <div class="row wrap">
+            <h2><svg><use href="#i-users"/></svg>协作者管理</h2>
+            <span class="badge push" id="github-oauth-status"></span>
+          </div>
+          <form id="collab-policy" class="stack">
+            <div class="row wrap">
+              <label class="check"><input type="checkbox" role="switch" name="githubLoginEnabled">允许 GitHub OAuth 协作登录</label>
+            </div>
+            <div class="columns">
+              <label>默认单人空间软限额 (MB)<input name="memberQuotaMb" type="number" min="0" max="100000" required><small>0 表示不限制；管理员不受限。</small></label>
+              <label>默认单人短链上限 (条)<input name="memberMaxLinks" type="number" min="-1" max="10000" required><small>0 关闭协作者短链，-1 表示不限制。</small></label>
+            </div>
+            <button class="button push">保存协作规则</button>
+          </form>
+          <hr class="sep">
+          <form id="create-user" class="stack">
+            <div class="columns-3">
+              <label>协作者名称<input name="displayName" required maxlength="48" placeholder="如 Alice 或 小红"></label>
+              <label>专属目录名（可选）<input name="username" maxlength="36" placeholder="默认自动生成，对应 u/<名>/"></label>
+              <label>个人空间限额 MB（可选）<input name="quotaMb" type="number" min="0" max="100000" placeholder="继承全局默认"></label>
+            </div>
+            <button class="button primary push"><svg><use href="#i-plus"/></svg>新建密钥用户</button>
+          </form>
+          <div id="users"></div>
+        </section>
+        <section class="card panel stack">
+          <h2><svg><use href="#i-layers"/></svg>本地账号</h2>
+          <div id="local-accounts"></div>
+        </section>
+      </section>
+    </div>
+  </main>
+  <datalist id="suggestions"></datalist>
+  <input id="files" type="file" multiple accept="image/*,video/mp4,video/webm,video/quicktime" hidden>
+  <div id="drop" hidden><svg><use href="#i-upload"/></svg>松开以添加媒体文件</div>
+  <dialog id="upload-dialog" aria-labelledby="upload-title">
+    <form id="upload-form" class="stack">
+      <div class="row"><h2 id="upload-title">上传媒体</h2><button type="button" class="icon push" data-close aria-label="关闭"><svg><use href="#i-x"/></svg></button></div>
+      <div class="notice-banner row" id="upload-member-notice" hidden>
+        <svg><use href="#i-info"/></svg>
+        <span>外链默认公开且管理员可见，请勿上传私密或敏感文件。</span>
+      </div>
+      <div id="queue"></div>
+      <fieldset class="stack">
+        <div class="columns">
+          <label>目标分组<input name="group" list="suggestions" placeholder="选择或输入分组" required></label>
+          <label>可见性<select name="visibility"><option value="public">公开</option><option value="private">私有</option></select></label>
+        </div>
+        <small id="prefix-note"></small>
+        <label class="check"><input type="checkbox" name="webp">浏览器端转 WebP（质量 85%，自动跳过 SVG、GIF 和视频）</label>
+        <label class="check" id="shorten-field"><input type="checkbox" name="shorten">同时生成短链</label>
+        <footer class="row">
+          <button type="button" class="button" id="add-files"><svg><use href="#i-plus"/></svg>继续添加</button>
+          <button type="button" class="button" id="copy-all-md" hidden><svg><use href="#i-copy"/></svg>复制全部 Markdown</button>
+          <button class="button primary push" id="start-upload">开始上传</button>
+        </footer>
+      </fieldset>
+    </form>
+  </dialog>
+  <dialog id="modal" aria-labelledby="modal-title">
+    <div class="row modal-head"><h2 id="modal-title" class="clip"></h2><button type="button" class="icon push" data-close aria-label="关闭"><svg><use href="#i-x"/></svg></button></div>
+    <div id="modal-body" class="stack"></div>
+  </dialog>
+  <dialog id="confirmation" aria-labelledby="confirm-title">
+    <div class="stack">
+      <h2 id="confirm-title"></h2><p id="confirm-text"></p>
+      <div id="confirm-extra"></div>
+      <div class="row push"><button class="button" data-close autofocus>取消</button><button class="button danger" id="confirm">确定</button></div>
+    </div>
+  </dialog>
+  <div role="status" id="toast" hidden></div>
+  <noscript>请启用 JavaScript 以使用 cfbed。</noscript>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "name": "cfbed-cli",
+  "version": "0.2.0",
+  "description": "Portable dual-runtime (Node.js + Python 3) CLI skill for cfbed (Cloudflare R2 media host & short-link mapper)",
+  "type": "module",
+  "bin": {
+    "cfbed": "./scripts/cfbed.mjs"
+  },
+  "optionalDependencies": {
+    "sharp": "^0.34.5"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

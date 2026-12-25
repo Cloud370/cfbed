@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+!.env.example
+wrangler.jsonc
+LOCAL.md
+.local/
+__pycache__/
+*.py[cod]
+*.log
+.DS_Store
+coverage/

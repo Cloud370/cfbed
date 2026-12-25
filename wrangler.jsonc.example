@@ -1,0 +1,53 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "cfbed",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-12-08",
+  "workers_dev": true,
+  "preview_urls": false,
+  // 取消下方注释并填入你自己的 Cloudflare Account ID（单账号本地已登录 Wrangler 时也可省略）
+  // "account_id": "<your-cloudflare-account-id>",
+  // 可选：绑定自定义域名（域名需已托管在同一个 Cloudflare 账号下）
+  // "routes": [
+  //   {
+  //     "pattern": "img.example.com",
+  //     "custom_domain": true
+  //   }
+  // ],
+  "assets": {
+    "directory": "./public",
+    "run_worker_first": [
+      "/api/*"
+    ]
+  },
+  "r2_buckets": [
+    {
+      "binding": "BUCKET",
+      "bucket_name": "cfbed-media"
+    }
+  ],
+  "vars": {
+    "ACCOUNT_NAME": "cloud",
+    "R2_BUCKET_NAME": "cfbed-media"
+    // 绑定自定义域名后，可将公网基址填在这里（也可在网页后台「设置」中动态修改）
+    // "PUBLIC_BASE_URL": "https://img.example.com"
+  }
+  // 如需追加第二个 Cloudflare 账号，复制下方 env 段并使用 `wrangler login --profile <name>`：
+  // "env": {
+  //   "alt": {
+  //     "account_id": "<your-second-account-id>",
+  //     "name": "cfbed-alt",
+  //     "routes": [
+  //       { "pattern": "cdn.example.org", "custom_domain": true }
+  //     ],
+  //     "r2_buckets": [
+  //       { "binding": "BUCKET", "bucket_name": "cfbed-media-alt" }
+  //     ],
+  //     "vars": {
+  //       "ACCOUNT_NAME": "alt",
+  //       "R2_BUCKET_NAME": "cfbed-media-alt",
+  //       "PUBLIC_BASE_URL": "https://cdn.example.org"
+  //     }
+  //   }
+  // }
+}

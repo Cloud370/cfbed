@@ -1,0 +1,899 @@
+import {
+  INTERNAL_PREFIX,
+  MAX_UPLOAD_BYTES,
+} from '../shared/constants.js';
+import {
+  parseDurationSeconds,
+  signObjectPath,
+  verifyObjectSignature,
+} from '../shared/signing.js';
+import type {
+  AuthActor,
+  ObjectItem,
+  ObjectVisibility,
+  PolicyConfig,
+} from '../shared/types.js';
+import {
+  buildPublicUrl,
+  buildShortUrl,
+  computeMovedKeyForGroup,
+  decodeMetadataValue,
+  detectMimeType,
+  encodeMetadataValue,
+  encodePathSegments,
+  extractGroupFromKey,
+  generateObjectKey,
+  isKeyInPrivatePrefix,
+  isSafeInlineMime,
+  matchesReferer,
+  normalizeObjectKey,
+  normalizePrefix,
+} from '../shared/validation.js';
+import {
+  authenticateRequest,
+  constrainPrefixForActor,
+  isKeyAllowedForActor,
+} from './auth.js';
+import {
+  errorResponse,
+  getDefaultCache,
+  jsonResponse,
+  purgeEdgeCache,
+  resolvePublicBaseUrl,
+  resolveSigningSecret,
+  type WorkerEnv,
+} from './env.js';
+import { createShortLinkInternal } from './links.js';
+import { computePrefixBytes, invalidateStatsCache } from './stats.js';
+
+function escapeMarkdownAlt(name: string): string {
+  return name.replace(/[\[\]\r\n]/g, '');
+}
+
+async function toObjectItem(
+  obj: R2Object,
+  baseUrl: string,
+  policy: PolicyConfig,
+  signingSecret?: string,
+): Promise<ObjectItem & { previewUrl: string }> {
+  const meta = obj.customMetadata ?? {};
+  const visibility: ObjectVisibility = meta.visibility === 'private' ? 'private' : 'public';
+  const effectiveVisibility: ObjectVisibility =
+    visibility === 'private' || isKeyInPrivatePrefix(obj.key, policy.privatePrefixes)
+      ? 'private'
+      : 'public';
+  const disabled = meta.disabled === '1';
+  const contentType = obj.httpMetadata?.contentType || detectMimeType(obj.key);
+  const url = buildPublicUrl(baseUrl, obj.key);
+  const originalName = decodeMetadataValue(meta.original_name);
+  const label = originalName || obj.key.split('/').pop() || obj.key;
+
+  let previewUrl = url;
+  if (effectiveVisibility === 'private' && signingSecret) {
+    const exp = Math.floor(Date.now() / 1000) + 900; // 15 分钟面板预览签名
+    const sig = await signObjectPath(obj.key, exp, signingSecret);
+    previewUrl = `${url}?exp=${exp}&sig=${encodeURIComponent(sig)}`;
+  }
+
+  return {
+    key: obj.key,
+    group: extractGroupFromKey(obj.key),
+    size: obj.size,
+    etag: obj.httpEtag || obj.etag,
+    contentType,
+    uploaded: obj.uploaded.toISOString(),
+    visibility,
+    effectiveVisibility,
+    disabled,
+    owner: meta.owner || 'admin',
+    ...(originalName ? { originalName } : {}),
+    url,
+    previewUrl,
+    markdown: `![${escapeMarkdownAlt(label)}](${url})`,
+  };
+}
+
+async function purgeKeyCaches(request: Request, policy: PolicyConfig, key: string): Promise<void> {
+  const reqOrigin = new URL(request.url).origin;
+  await purgeEdgeCache(reqOrigin, key);
+  if (policy.publicBaseUrl && !policy.publicBaseUrl.startsWith(reqOrigin)) {
+    await purgeEdgeCache(policy.publicBaseUrl, key);
+  }
+}
+
+export async function handleServeObject(
+  request: Request,
+  env: WorkerEnv,
+  ctx: ExecutionContext | undefined,
+  rawKey: string,
+  policy: PolicyConfig,
+): Promise<Response> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method Not Allowed', { status: 405 });
+  }
+
+  let key: string;
+  try {
+    key = normalizeObjectKey(rawKey);
+  } catch {
+    return new Response('Not Found', { status: 404 });
+  }
+
+  const url = new URL(request.url);
+  const signingSecret = await resolveSigningSecret(env);
+  const expParam = url.searchParams.get('exp');
+  const sigParam = url.searchParams.get('sig');
+  const hasValidSig =
+    expParam && sigParam
+      ? await verifyObjectSignature(key, expParam, sigParam, signingSecret)
+      : false;
+
+  // 如果全局公网访问关闭，仅允许签名外链或已认证管理员直读
+  let isAdminBypass = false;
+  if (!policy.publicAccess && !hasValidSig) {
+    const auth = await authenticateRequest(request, env, policy);
+    if (auth.ok && auth.actor.role === 'admin') {
+      isAdminBypass = true;
+    } else {
+      return new Response('Public access is disabled', {
+        status: 403,
+        headers: { 'Cache-Control': 'no-store' },
+      });
+    }
+  }
+
+  // 防盗链 Referer 校验（签名外链和管理员直读豁免）
+  if (!hasValidSig && !isAdminBypass) {
+    const referer = request.headers.get('Referer');
+    if (!matchesReferer(referer, policy.allowedReferers, policy.allowEmptyReferer, url.hostname)) {
+      return new Response('Forbidden: Referer not allowed', {
+        status: 403,
+        headers: { 'Cache-Control': 'no-store' },
+      });
+    }
+  }
+
+  const inPrivatePrefix = isKeyInPrivatePrefix(key, policy.privatePrefixes);
+  if (inPrivatePrefix && !hasValidSig && !isAdminBypass) {
+    return new Response('Forbidden: Signed URL required', {
+      status: 403,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+
+  const rangeHeader = request.headers.get('Range');
+  const hasRange = Boolean(rangeHeader && /^bytes=/i.test(rangeHeader.trim()));
+
+  // 先向强一致的 R2 HEAD 校验最新状态与 ETag：保证转私有、禁用、删除在所有 Cloudflare 地区立刻生效，
+  // 且命中 Edge Cache 时直接返回缓存体免读对象正文
+  const headObj = await env.BUCKET.head(key);
+  if (!headObj) {
+    return new Response('Not Found', { status: 404 });
+  }
+
+  const headMeta = headObj.customMetadata ?? {};
+  if (headMeta.disabled === '1' && !isAdminBypass) {
+    return new Response('Forbidden: Object is disabled', {
+      status: 403,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+
+  const isPrivateObj = inPrivatePrefix || headMeta.visibility === 'private';
+  if (isPrivateObj && !hasValidSig && !isAdminBypass) {
+    return new Response('Forbidden: Signed URL required', {
+      status: 403,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+
+  const headEtag = headObj.httpEtag || `"${headObj.etag}"`;
+  const ifNoneMatch = request.headers.get('If-None-Match');
+  if (!hasRange && ifNoneMatch && (ifNoneMatch === headEtag || ifNoneMatch === headObj.etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: headEtag,
+        'Cache-Control': isPrivateObj
+          ? 'private, no-store'
+          : `public, max-age=${policy.cacheMaxAge}`,
+      },
+    });
+  }
+
+  // 仅对公开、非签名、非私有、非禁用、非 Range 的 GET 尝试命中 Edge Cache（校验 ETag 与 R2 一致才放行）
+  const cache = getDefaultCache();
+  const canUseEdgeCache =
+    cache !== null &&
+    request.method === 'GET' &&
+    !hasRange &&
+    !hasValidSig &&
+    !isAdminBypass &&
+    !isPrivateObj &&
+    headMeta.disabled !== '1' &&
+    policy.publicAccess;
+
+  const cacheKeyUrl = `${url.origin}/${encodePathSegments(key)}`;
+  const cacheRequest = new Request(cacheKeyUrl, { method: 'GET' });
+
+  if (canUseEdgeCache) {
+    try {
+      const hit = await cache.match(cacheRequest);
+      if (hit && hit.headers.get('ETag') === headEtag) {
+        return hit;
+      }
+    } catch {
+      // 忽略边缘缓存不可用异常
+    }
+  }
+
+  let rangeSpec: { offset: number; length: number } | undefined;
+  let totalSizeForRange: number | undefined;
+  if (request.method === 'GET' && hasRange && rangeHeader) {
+    totalSizeForRange = headObj.size;
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+    if (!match || (!match[1] && !match[2])) {
+      return new Response('Range Not Satisfiable', {
+        status: 416,
+        headers: { 'Content-Range': `bytes */${headObj.size}` },
+      });
+    }
+    let start: number;
+    let end: number;
+    if (match[1] === '') {
+      const suffixLen = Number(match[2]);
+      if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+        return new Response('Range Not Satisfiable', {
+          status: 416,
+          headers: { 'Content-Range': `bytes */${headObj.size}` },
+        });
+      }
+      start = Math.max(0, headObj.size - suffixLen);
+      end = headObj.size - 1;
+    } else {
+      start = Number(match[1]);
+      end = match[2] === '' ? headObj.size - 1 : Math.min(headObj.size - 1, Number(match[2]));
+    }
+    if (
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      start < 0 ||
+      start >= headObj.size ||
+      end < start
+    ) {
+      return new Response('Range Not Satisfiable', {
+        status: 416,
+        headers: { 'Content-Range': `bytes */${headObj.size}` },
+      });
+    }
+    rangeSpec = { offset: start, length: end - start + 1 };
+  }
+
+  const object =
+    request.method === 'HEAD'
+      ? headObj
+      : rangeSpec
+        ? await env.BUCKET.get(key, { range: rangeSpec })
+        : await env.BUCKET.get(key);
+  if (!object) {
+    return new Response('Not Found', { status: 404 });
+  }
+
+  const meta = object.customMetadata ?? headMeta;
+  const etag = object.httpEtag || `"${object.etag}"`;
+
+  const contentType = object.httpMetadata?.contentType || detectMimeType(key);
+  const headers = new Headers();
+  headers.set('Content-Type', contentType);
+  headers.set('ETag', etag);
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Accept-Ranges', 'bytes');
+
+  let status = 200;
+  if (rangeSpec && totalSizeForRange !== undefined) {
+    status = 206;
+    const end = rangeSpec.offset + rangeSpec.length - 1;
+    headers.set('Content-Range', `bytes ${rangeSpec.offset}-${end}/${totalSizeForRange}`);
+    headers.set('Content-Length', String(rangeSpec.length));
+  } else {
+    headers.set('Content-Length', String(object.size));
+  }
+
+  // 防止 SVG/HTML 等非安全内联格式在同域执行脚本窃取管理页令牌
+  if (!isSafeInlineMime(contentType)) {
+    headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
+    headers.set('Content-Disposition', `inline; filename="${encodeURIComponent(key.split('/').pop() || 'file')}"`);
+  }
+
+  if (isPrivateObj || hasValidSig || isAdminBypass) {
+    headers.set('Cache-Control', 'private, no-store');
+  } else {
+    headers.set('Cache-Control', `public, max-age=${policy.cacheMaxAge}`);
+  }
+
+  const body = request.method === 'HEAD' ? null : (object as R2ObjectBody).body;
+  const response = new Response(body, { status, headers });
+
+  if (canUseEdgeCache && status === 200 && !isPrivateObj && meta.disabled !== '1' && policy.cacheMaxAge > 0) {
+    const putPromise = cache.put(cacheRequest, response.clone()).catch(() => {});
+    if (ctx) {
+      ctx.waitUntil(putPromise);
+    } else {
+      await putPromise;
+    }
+  }
+
+  return response;
+}
+
+export async function handleUpload(
+  request: Request,
+  env: WorkerEnv,
+  policy: PolicyConfig,
+  actor: AuthActor,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const reqContentType = request.headers.get('Content-Type') || '';
+
+  let fileData: ArrayBuffer | ReadableStream<Uint8Array>;
+  let incomingBytes = 0;
+  const rawHeaderFilename = request.headers.get('X-Filename') || '';
+  let filename = url.searchParams.get('filename') || '';
+  if (!filename && rawHeaderFilename) {
+    try {
+      filename = decodeURIComponent(rawHeaderFilename);
+    } catch {
+      filename = rawHeaderFilename;
+    }
+  }
+  let contentType = '';
+  let explicitKey = url.searchParams.get('key') || '';
+  let group = url.searchParams.get('group') || '';
+  let prefix = url.searchParams.get('prefix') || '';
+  let flat = url.searchParams.get('flat') === '1' || url.searchParams.get('flat') === 'true';
+  let visibility: ObjectVisibility =
+    url.searchParams.get('visibility') === 'private' ? 'private' : 'public';
+  let shorten = url.searchParams.get('shorten') === '1' || url.searchParams.get('shorten') === 'true';
+  let shortSlug = url.searchParams.get('slug') || '';
+
+  if (reqContentType.toLowerCase().includes('multipart/form-data')) {
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return errorResponse(request, 400, 'Invalid multipart/form-data payload');
+    }
+    const fileField = form.get('file');
+    if (!(fileField instanceof File)) {
+      return errorResponse(request, 400, 'Missing "file" field in multipart form');
+    }
+    if (fileField.size === 0) {
+      return errorResponse(request, 400, 'Upload file cannot be empty');
+    }
+    if (fileField.size > MAX_UPLOAD_BYTES) {
+      return errorResponse(
+        request,
+        413,
+        `File exceeds Worker upload limit (${Math.floor(MAX_UPLOAD_BYTES / 1024 / 1024)} MiB). Use CLI direct R2 mode for larger files.`,
+      );
+    }
+    incomingBytes = fileField.size;
+    fileData = fileField.stream();
+    filename = String(form.get('filename') || fileField.name || filename || 'upload.bin');
+    contentType = fileField.type || detectMimeType(filename);
+    explicitKey = String(form.get('key') || explicitKey || '').trim();
+    group = String(form.get('group') || group || '').trim();
+    prefix = String(form.get('prefix') || prefix || '').trim();
+    if (form.get('flat') === '1' || form.get('flat') === 'true') flat = true;
+    if (form.get('visibility') === 'private') visibility = 'private';
+    if (form.get('shorten') === '1' || form.get('shorten') === 'true') shorten = true;
+    shortSlug = String(form.get('slug') || shortSlug || '').trim();
+  } else {
+    const contentLengthHeader = request.headers.get('Content-Length');
+    const contentLength = contentLengthHeader !== null ? Number(contentLengthHeader) : NaN;
+    if (Number.isFinite(contentLength) && contentLength > MAX_UPLOAD_BYTES) {
+      return errorResponse(
+        request,
+        413,
+        `Payload exceeds Worker upload limit (${Math.floor(MAX_UPLOAD_BYTES / 1024 / 1024)} MiB).`,
+      );
+    }
+    if (Number.isFinite(contentLength) && contentLength <= 0) {
+      return errorResponse(request, 400, 'Upload body cannot be empty');
+    }
+    // 已知长度的原始二进制流直接零拷贝透传给 R2，支持大 MP4 录屏且几乎不占 Worker 内存
+    if (request.body && Number.isFinite(contentLength) && contentLength > 0) {
+      incomingBytes = contentLength;
+      fileData = request.body;
+    } else {
+      const buf = await request.arrayBuffer();
+      if (buf.byteLength > MAX_UPLOAD_BYTES) {
+        return errorResponse(
+          request,
+          413,
+          `Payload exceeds Worker upload limit (${Math.floor(MAX_UPLOAD_BYTES / 1024 / 1024)} MiB).`,
+        );
+      }
+      if (buf.byteLength === 0) {
+        return errorResponse(request, 400, 'Upload body cannot be empty');
+      }
+      incomingBytes = buf.byteLength;
+      fileData = buf;
+    }
+    contentType =
+      reqContentType && !reqContentType.includes('application/octet-stream')
+        ? reqContentType.split(';')[0]!.trim()
+        : detectMimeType(explicitKey || filename || 'file.bin');
+    if (!filename) {
+      filename = explicitKey.split('/').pop() || 'upload';
+    }
+  }
+
+  let key: string;
+  try {
+    if (explicitKey) {
+      key = normalizeObjectKey(explicitKey);
+      if (actor.role !== 'admin' && actor.allowedPrefix && !key.startsWith(actor.allowedPrefix)) {
+        if (key.startsWith('u/')) {
+          return errorResponse(
+            request,
+            403,
+            `Access denied: token is restricted to prefix "${actor.allowedPrefix}"`,
+          );
+        }
+        key = normalizeObjectKey(`${actor.allowedPrefix}${key}`);
+      }
+    } else {
+      let effectivePrefix = prefix ? normalizePrefix(prefix) : '';
+      let effectiveGroup = group || (actor.role === 'admin' ? policy.defaultGroup : '');
+      if (actor.role !== 'admin' && actor.allowedPrefix) {
+        if (effectivePrefix && !effectivePrefix.startsWith(actor.allowedPrefix)) {
+          if (effectivePrefix.startsWith('u/')) {
+            return errorResponse(
+              request,
+              403,
+              `Access denied: token is restricted to prefix "${actor.allowedPrefix}"`,
+            );
+          }
+          effectivePrefix = normalizePrefix(`${actor.allowedPrefix}${effectivePrefix}`);
+        } else if (!effectivePrefix) {
+          if (effectiveGroup && effectiveGroup !== 'default') {
+            const normGrp = normalizePrefix(effectiveGroup);
+            if (normGrp.startsWith(actor.allowedPrefix)) {
+              effectivePrefix = normGrp;
+            } else if (normGrp.startsWith('u/')) {
+              return errorResponse(
+                request,
+                403,
+                `Access denied: token is restricted to prefix "${actor.allowedPrefix}"`,
+              );
+            } else {
+              effectivePrefix = normalizePrefix(`${actor.allowedPrefix}${normGrp}`);
+            }
+          } else {
+            effectivePrefix = actor.allowedPrefix;
+          }
+        }
+        effectiveGroup = '';
+      }
+      key = generateObjectKey({
+        filename,
+        contentType,
+        group: effectiveGroup,
+        prefix: effectivePrefix,
+        flat,
+      });
+    }
+  } catch (err) {
+    return errorResponse(request, 400, (err as Error).message);
+  }
+
+  if (!isKeyAllowedForActor(actor, key)) {
+    return errorResponse(
+      request,
+      403,
+      `Access denied: token is restricted to prefix "${actor.allowedPrefix}"`,
+    );
+  }
+
+  // 协作者轻量软空间配额（独立只扫该协作者目录，不读短链；覆盖上传按体积差额计算）
+  if (actor.role === 'member' && actor.quotaMb && actor.quotaMb > 0 && actor.allowedPrefix) {
+    const quotaBytes = actor.quotaMb * 1024 * 1024;
+    const [usedBytes, existingObj] = await Promise.all([
+      computePrefixBytes(env.BUCKET, actor.allowedPrefix),
+      explicitKey ? env.BUCKET.head(key) : Promise.resolve(null),
+    ]);
+    const deltaBytes = Math.max(0, incomingBytes - (existingObj?.size ?? 0));
+    if (usedBytes + deltaBytes > quotaBytes) {
+      return errorResponse(
+        request,
+        413,
+        `已超出个人空间软限额 (${actor.quotaMb} MB)，请清理旧文件或联系管理员调整配额`,
+        'quota_exceeded',
+      );
+    }
+  }
+
+  const uploadedAt = new Date().toISOString();
+  const customMetadata: Record<string, string> = {
+    visibility,
+    disabled: '0',
+    owner: actor.name,
+    uploaded_at: uploadedAt,
+  };
+  if (filename) {
+    customMetadata.original_name = encodeMetadataValue(filename.slice(0, 180));
+  }
+
+  const putResult = await env.BUCKET.put(key, fileData, {
+    httpMetadata: {
+      contentType: contentType || detectMimeType(key),
+    },
+    customMetadata,
+  });
+
+  await purgeKeyCaches(request, policy, key);
+  invalidateStatsCache();
+
+  const baseUrl = resolvePublicBaseUrl(request, env, policy);
+  const signingSecret = await resolveSigningSecret(env);
+  const item = await toObjectItem(putResult, baseUrl, policy, signingSecret);
+
+  let shortUrl: string | undefined;
+  let linkSlug: string | undefined;
+  const canCreateShort = actor.role === 'admin' || (actor.maxLinks ?? policy.memberMaxLinks) !== 0;
+  if (shorten && canCreateShort) {
+    try {
+      const link = await createShortLinkInternal(env.BUCKET, actor, policy, {
+        target: key,
+        targetType: 'image',
+        slug: shortSlug || undefined,
+        mode: 'proxy',
+        note: filename || key,
+      });
+      linkSlug = link.slug;
+      shortUrl = buildShortUrl(baseUrl, link.slug, policy.shortLinkPrefix);
+    } catch {
+      // 短链创建失败（如达到软上限）不阻塞已成功上传的图片
+    }
+  }
+
+  return jsonResponse(
+    request,
+    {
+      ok: true,
+      object: item,
+      ...(shortUrl ? { shortUrl, slug: linkSlug } : {}),
+    },
+    201,
+  );
+}
+
+export async function handleListObjects(
+  request: Request,
+  env: WorkerEnv,
+  policy: PolicyConfig,
+  actor: AuthActor,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const rawPrefix = url.searchParams.get('prefix') || '';
+  const group = (url.searchParams.get('group') || '').trim();
+  const query = (url.searchParams.get('q') || '').trim().toLowerCase();
+  const cursorParam = url.searchParams.get('cursor') || undefined;
+  const limitRaw = Number(url.searchParams.get('limit') || 60);
+  const limit = Math.max(1, Math.min(200, Number.isFinite(limitRaw) ? Math.floor(limitRaw) : 60));
+
+  let requestedPrefix = '';
+  try {
+    if (rawPrefix) {
+      requestedPrefix = normalizePrefix(rawPrefix);
+    } else if (group && group !== 'all' && group !== 'default') {
+      requestedPrefix = normalizePrefix(group);
+    }
+  } catch (err) {
+    return errorResponse(request, 400, (err as Error).message);
+  }
+
+  const effectivePrefix = constrainPrefixForActor(actor, requestedPrefix);
+  if (effectivePrefix === null) {
+    return errorResponse(
+      request,
+      403,
+      `Access denied: token is restricted to prefix "${actor.allowedPrefix}"`,
+    );
+  }
+
+  const baseUrl = resolvePublicBaseUrl(request, env, policy);
+  const signingSecret = await resolveSigningSecret(env);
+
+  const collected: R2Object[] = [];
+  let cursor = cursorParam;
+  let nextCursor: string | null = null;
+  let safetyLoops = 0;
+
+  while (collected.length < limit && safetyLoops < 20) {
+    safetyLoops++;
+    const remaining = limit - collected.length;
+    const listed = await env.BUCKET.list({
+      prefix: effectivePrefix || undefined,
+      limit: remaining,
+      cursor,
+      include: ['httpMetadata', 'customMetadata'],
+    } as R2ListOptions);
+
+    for (const obj of listed.objects) {
+      if (obj.key.startsWith(INTERNAL_PREFIX)) continue;
+      if (actor.role === 'admin' && group === 'default' && obj.key.includes('/')) continue;
+      if (query) {
+        const orig = decodeMetadataValue(obj.customMetadata?.original_name) || '';
+        const hay = `${obj.key} ${orig} ${obj.customMetadata?.owner || ''}`.toLowerCase();
+        if (!hay.includes(query)) continue;
+      }
+      collected.push(obj);
+    }
+
+    if (!listed.truncated) {
+      nextCursor = null;
+      break;
+    }
+    cursor = listed.cursor;
+    nextCursor = listed.cursor;
+    if (collected.length >= limit) break;
+  }
+
+  // 列表按最新上传靠前，符合图床预览直觉
+  collected.sort((a, b) => b.uploaded.getTime() - a.uploaded.getTime());
+
+  const items = await Promise.all(
+    collected.map((obj) => toObjectItem(obj, baseUrl, policy, signingSecret)),
+  );
+
+  return jsonResponse(request, {
+    ok: true,
+    items,
+    nextCursor,
+    count: items.length,
+  });
+}
+
+export async function handleGetObjectMeta(
+  request: Request,
+  env: WorkerEnv,
+  policy: PolicyConfig,
+  actor: AuthActor,
+  rawKey: string,
+): Promise<Response> {
+  let key: string;
+  try {
+    key = normalizeObjectKey(rawKey);
+  } catch (err) {
+    return errorResponse(request, 400, (err as Error).message);
+  }
+
+  if (!isKeyAllowedForActor(actor, key)) {
+    return errorResponse(request, 403, 'Access denied for this object prefix');
+  }
+
+  const obj = await env.BUCKET.head(key);
+  if (!obj) {
+    return errorResponse(request, 404, 'Object not found');
+  }
+
+  const baseUrl = resolvePublicBaseUrl(request, env, policy);
+  const signingSecret = await resolveSigningSecret(env);
+  const item = await toObjectItem(obj, baseUrl, policy, signingSecret);
+
+  return jsonResponse(request, { ok: true, object: item });
+}
+
+export async function handlePatchObject(
+  request: Request,
+  env: WorkerEnv,
+  policy: PolicyConfig,
+  actor: AuthActor,
+  rawKey: string,
+): Promise<Response> {
+  let key: string;
+  try {
+    key = normalizeObjectKey(rawKey);
+  } catch (err) {
+    return errorResponse(request, 400, (err as Error).message);
+  }
+
+  if (!isKeyAllowedForActor(actor, key)) {
+    return errorResponse(request, 403, 'Access denied for this object prefix');
+  }
+
+  let body: {
+    visibility?: ObjectVisibility;
+    disabled?: boolean;
+    moveToKey?: string;
+    moveToGroup?: string;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return errorResponse(request, 400, 'Invalid JSON body');
+  }
+
+  const existing = await env.BUCKET.get(key);
+  if (!existing) {
+    return errorResponse(request, 404, 'Object not found');
+  }
+
+  const nextMeta: Record<string, string> = { ...(existing.customMetadata ?? {}) };
+  if (body.visibility === 'public' || body.visibility === 'private') {
+    nextMeta.visibility = body.visibility;
+  }
+  if (typeof body.disabled === 'boolean') {
+    nextMeta.disabled = body.disabled ? '1' : '0';
+  }
+
+  let targetKey = key;
+  try {
+    if (body.moveToKey) {
+      targetKey = normalizeObjectKey(body.moveToKey);
+      if (actor.role !== 'admin' && actor.allowedPrefix && !targetKey.startsWith(actor.allowedPrefix) && !targetKey.startsWith('u/')) {
+        targetKey = normalizeObjectKey(`${actor.allowedPrefix}${targetKey}`);
+      }
+    } else if (typeof body.moveToGroup === 'string') {
+      const trimmedGrp = body.moveToGroup.trim();
+      if (actor.role !== 'admin' && actor.allowedPrefix) {
+        const basename = key.split('/').pop()!;
+        if (!trimmedGrp || trimmedGrp === 'default') {
+          targetKey = normalizeObjectKey(`${actor.allowedPrefix}${basename}`);
+        } else if (trimmedGrp.startsWith('u/')) {
+          targetKey = computeMovedKeyForGroup(key, trimmedGrp);
+        } else {
+          targetKey = normalizeObjectKey(`${actor.allowedPrefix}${normalizePrefix(trimmedGrp)}${basename}`);
+        }
+      } else {
+        targetKey = computeMovedKeyForGroup(key, trimmedGrp);
+      }
+    }
+  } catch (err) {
+    return errorResponse(request, 400, (err as Error).message);
+  }
+
+  if (!isKeyAllowedForActor(actor, targetKey)) {
+    return errorResponse(request, 403, 'Target path is outside allowed prefix');
+  }
+
+  const written = await env.BUCKET.put(targetKey, existing.body, {
+    httpMetadata: existing.httpMetadata,
+    customMetadata: nextMeta,
+  });
+
+  if (targetKey !== key) {
+    await env.BUCKET.delete(key);
+    await purgeKeyCaches(request, policy, key);
+  }
+  await purgeKeyCaches(request, policy, targetKey);
+  invalidateStatsCache();
+
+  const baseUrl = resolvePublicBaseUrl(request, env, policy);
+  const signingSecret = await resolveSigningSecret(env);
+  const item = await toObjectItem(written, baseUrl, policy, signingSecret);
+
+  return jsonResponse(request, {
+    ok: true,
+    object: item,
+    movedFrom: targetKey !== key ? key : undefined,
+  });
+}
+
+export async function handleDeleteObject(
+  request: Request,
+  env: WorkerEnv,
+  policy: PolicyConfig,
+  actor: AuthActor,
+  rawKey: string,
+): Promise<Response> {
+  let key: string;
+  try {
+    key = normalizeObjectKey(rawKey);
+  } catch (err) {
+    return errorResponse(request, 400, (err as Error).message);
+  }
+
+  if (!isKeyAllowedForActor(actor, key)) {
+    return errorResponse(request, 403, 'Access denied for this object prefix');
+  }
+
+  await env.BUCKET.delete(key);
+  await purgeKeyCaches(request, policy, key);
+  invalidateStatsCache();
+
+  return jsonResponse(request, { ok: true, deleted: key });
+}
+
+export async function handleBatchDelete(
+  request: Request,
+  env: WorkerEnv,
+  policy: PolicyConfig,
+  actor: AuthActor,
+): Promise<Response> {
+  let body: { keys?: unknown };
+  try {
+    body = (await request.json()) as { keys?: unknown };
+  } catch {
+    return errorResponse(request, 400, 'Invalid JSON body');
+  }
+  if (!Array.isArray(body.keys) || body.keys.length === 0) {
+    return errorResponse(request, 400, 'Expected non-empty "keys" array');
+  }
+  if (body.keys.length > 200) {
+    return errorResponse(request, 400, 'Batch delete supports at most 200 keys per call');
+  }
+
+  const validKeys: string[] = [];
+  for (const raw of body.keys) {
+    if (typeof raw !== 'string') continue;
+    try {
+      const normalized = normalizeObjectKey(raw);
+      if (!isKeyAllowedForActor(actor, normalized)) {
+        return errorResponse(request, 403, `Access denied for key "${normalized}"`);
+      }
+      validKeys.push(normalized);
+    } catch (err) {
+      return errorResponse(request, 400, (err as Error).message);
+    }
+  }
+
+  if (validKeys.length > 0) {
+    await env.BUCKET.delete(validKeys);
+    await Promise.all(validKeys.map((k) => purgeKeyCaches(request, policy, k)));
+    invalidateStatsCache();
+  }
+
+  return jsonResponse(request, {
+    ok: true,
+    deleted: validKeys,
+    count: validKeys.length,
+  });
+}
+
+export async function handleSignObject(
+  request: Request,
+  env: WorkerEnv,
+  policy: PolicyConfig,
+  actor: AuthActor,
+): Promise<Response> {
+  const secret = await resolveSigningSecret(env);
+  if (!secret) {
+    return errorResponse(request, 503, 'Signing secret is not configured');
+  }
+
+  let body: { key?: string; ttl?: string | number };
+  try {
+    body = (await request.json()) as { key?: string; ttl?: string | number };
+  } catch {
+    return errorResponse(request, 400, 'Invalid JSON body');
+  }
+
+  let key: string;
+  let ttlSec: number;
+  try {
+    key = normalizeObjectKey(body.key || '');
+    ttlSec = parseDurationSeconds(body.ttl ?? '1h');
+  } catch (err) {
+    return errorResponse(request, 400, (err as Error).message);
+  }
+
+  if (!isKeyAllowedForActor(actor, key)) {
+    return errorResponse(request, 403, 'Access denied for this object prefix');
+  }
+
+  const exp = Math.floor(Date.now() / 1000) + ttlSec;
+  const sig = await signObjectPath(key, exp, secret);
+  const baseUrl = resolvePublicBaseUrl(request, env, policy);
+  const signedUrl = `${buildPublicUrl(baseUrl, key)}?exp=${exp}&sig=${encodeURIComponent(sig)}`;
+
+  return jsonResponse(request, {
+    ok: true,
+    key,
+    url: signedUrl,
+    expiresAt: new Date(exp * 1000).toISOString(),
+    ttlSeconds: ttlSec,
+  });
+}

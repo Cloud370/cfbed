@@ -1,0 +1,38 @@
+{
+  "name": "cfbed",
+  "version": "0.2.0",
+  "description": "Minimal Cloudflare R2 image host, short-link mapper, and dual-runtime AI CLI",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "cfbed": "./dist/cli.js"
+  },
+  "scripts": {
+    "build:cli": "esbuild src/cli/repo-entry.ts --bundle --platform=node --format=esm --target=node20 --outfile=dist/cli.js --external:sharp --banner:js='#!/usr/bin/env node' && chmod +x dist/cli.js",
+    "build:skill": "mkdir -p skills/cfbed/scripts && esbuild src/cli/skill-entry.ts --bundle --minify --platform=node --format=esm --target=node20 --outfile=skills/cfbed/scripts/cfbed.mjs --external:sharp --banner:js='#!/usr/bin/env node' && chmod +x skills/cfbed/scripts/cfbed.mjs",
+    "build": "npm run build:cli && npm run build:skill",
+    "pack:skill": "npm run build:skill && tar -czf /tmp/cfbed-skill.tar.gz -C skills cfbed && echo 'Packed: /tmp/cfbed-skill.tar.gz'",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev": "CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV=false wrangler dev",
+    "setup": "npm run build:cli && node dist/cli.js setup",
+    "deploy": "npm run build:cli && node dist/cli.js deploy",
+    "smoke": "node scripts/smoke-test.mjs",
+    "check": "npm run typecheck && npm run build && npm test && node --check skills/cfbed/scripts/cfbed.mjs && python3 -m py_compile skills/cfbed/scripts/cfbed.py && node --check public/_ui/theme-init.js && node --check public/_ui/app.js && wrangler deploy --dry-run --env=''"
+  },
+  "dependencies": {
+    "sharp": "^0.34.5"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.0.0",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1",
+    "wrangler": "^4.171.1"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
