@@ -342,25 +342,43 @@ export async function handleGithubOAuthCallback(
     return redirectToUiError(url.origin, 'invalid_state', '登录会话已过期或状态不匹配，请重试', clearCookie);
   }
 
-  // 1. 用 code 换取 GitHub access_token
+  // 1. 用 code 换取 GitHub access_token（按 RFC 6749 使用 form-urlencoded，遇到偶发 5xx/429 自动重试一次）
   const callbackUrl = `${url.origin}/api/auth/github/callback`;
-  const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-      'User-Agent': 'cfbed',
-    },
-    body: JSON.stringify({
-      client_id: env.GITHUB_CLIENT_ID!.trim(),
-      client_secret: env.GITHUB_CLIENT_SECRET!.trim(),
-      code,
-      redirect_uri: callbackUrl,
-    }),
-    redirect: 'manual',
-  });
-  if (!tokenRes.ok) {
-    return redirectToUiError(url.origin, 'token_exchange', '无法从 GitHub 获取访问令牌，请稍后重试', clearCookie);
+  const tokenBody = new URLSearchParams({
+    client_id: env.GITHUB_CLIENT_ID!.trim(),
+    client_secret: env.GITHUB_CLIENT_SECRET!.trim(),
+    code,
+    redirect_uri: callbackUrl,
+  }).toString();
+
+  let tokenRes: Response | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': 'cfbed/0.2.0',
+        },
+        body: tokenBody,
+        redirect: 'manual',
+      });
+      if (tokenRes.ok || (tokenRes.status < 500 && tokenRes.status !== 429)) {
+        break;
+      }
+    } catch {
+      tokenRes = null;
+    }
+  }
+  if (!tokenRes || !tokenRes.ok) {
+    const statusHint = tokenRes ? `（HTTP ${tokenRes.status}）` : '（网络超时）';
+    return redirectToUiError(
+      url.origin,
+      'token_exchange',
+      `无法从 GitHub 获取访问令牌${statusHint}，请稍后重试`,
+      clearCookie,
+    );
   }
   const tokenJson = (await tokenRes.json()) as { access_token?: string; error?: string };
   if (!tokenJson.access_token) {
