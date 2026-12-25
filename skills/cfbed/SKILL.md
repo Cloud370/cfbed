@@ -17,44 +17,38 @@ Pick the first available command and reuse it consistently (`CFBED`):
 
 Always prefer `--json` for structured machine-readable output.
 
-## 2. One-Time Login State Machine (Never Repeatedly Ask for Tokens)
+## 2. Optimistic Execution & Lazy One-Time Login
 
-Credentials live locally at `~/.config/cfbed/config.json` (`0600`) — never write secrets inside the skill folder or repository.
+Credentials live locally at `~/.config/cfbed/config.json` (`0600`) — never write secrets inside the skill folder or repository. (For ephemeral CI/sandbox runs, `CFBED_URL` + `CFBED_TOKEN` env vars also work without writing a config file.)
 
-Follow this exact 3-step flow:
+### Default — Run the target command directly
+**Do NOT run `whoami` before every task.** Execute the user's requested command right away (e.g. `$CFBED up ./shot.png -g blog --json`, `$CFBED ls --json`, `$CFBED link create ...`). When the machine is already authenticated, the task finishes in a single call with zero extra round-trips.
 
-### Step A — Check existing login first
-Always run:
-```bash
-$CFBED whoami --json
-```
-- If `ok: true`: the machine is already authenticated. **Proceed directly to the user's upload/link/list task without asking for any URL or token.**
-- Only if `whoami` fails (`exitCode: 2` no profile, or `401` expired/invalid): proceed to Step B.
+Only call `$CFBED whoami --json` when the user explicitly asks which site/account/role they are logged in as, or when diagnosing connection issues.
 
-### Step B — Guide a one-time login (works locally, over SSH/VPS, and in containers)
+### On Auth Failure Only — Decoupled One-Time Login, Then Retry
+Only if the target command fails with `code: "AUTH_REQUIRED"` (no local profile), `code: "UNAUTHORIZED"` / HTTP `401` (expired or invalid token), or a "Not logged in" error:
+
 Ask the user for their cfbed site URL (e.g. `https://img.example.com`) and pick whichever login path fits best:
 
-- **Path 1 — Cross-network browser / GitHub one-click login (no `127.0.0.1` required)**
-  1. Start a non-blocking login session:
+- **Path 1 — Decoupled browser / GitHub one-click login (non-blocking; works locally, over SSH/VPS, and in containers)**
+  1. Start a login ticket without blocking:
      ```bash
      $CFBED login https://img.example.com --start --json
      ```
-  2. Share `loginUrl` with the user. Ask them to open it in any browser, sign in (with password or GitHub), and click **确认授权终端**, then reply "done".
-  3. Complete and persist the login locally:
+  2. Send `loginUrl` to the user. Ask them to open it in any browser, sign in (with password or GitHub), click **确认授权终端**, and reply "done".
+  3. Complete and save the login locally:
      ```bash
      $CFBED login https://img.example.com --complete --code "<code_from_step1>" --secret "<secret_from_step1>" --json
      ```
      (If `status` is still `"pending"`, let the user know they haven't clicked confirm yet.)
 
-- **Path 2 — Direct password or collaborator key (fastest if user already has one)**
+- **Path 2 — Direct password or collaborator key (fastest if the user already has one)**
   ```bash
   $CFBED login https://img.example.com --token "<password_or_cfbu_key>" --json
   ```
 
-### Step C — Execute the task
-Once `login` succeeds, `~/.config/cfbed/config.json` is saved as the default profile (`0600`) and every future conversation works immediately from Step A.
-
-(For ephemeral CI/sandbox runs, `CFBED_URL` + `CFBED_TOKEN` env vars also work without writing a config file.)
+Once `login` succeeds, `~/.config/cfbed/config.json` is saved as the default profile (`0600`). **Immediately retry the user's original command**, and every future task will succeed directly without prompting again.
 
 ## 3. Common Commands
 
@@ -104,6 +98,6 @@ $CFBED user remove <userId> --purge-files --json
 
 ## Notes for Agents
 
-- `--json` writes `{ "ok": true, ... }` to stdout, or `{ "ok": false, "error": "..." }` to stderr.
-- Exit codes: `0` success, `2` invalid arguments/config, `3` network/auth/remote error.
-- Collaborator accounts (`role: "member"`) are automatically isolated inside `u/<username>/` and subject to soft storage & short-link quotas; remind collaborators when relevant that links are public by default and admins can view/manage all files.
+- `--json` writes `{ "ok": true, ... }` to stdout, or `{ "ok": false, "error": "...", "exitCode": 2|3, "code"?: "AUTH_REQUIRED"|"UNAUTHORIZED"|... }` to stderr.
+- Exit codes: `0` success, `2` invalid arguments/config (`code: "AUTH_REQUIRED"` when not logged in), `3` network/auth/remote error (`code: "UNAUTHORIZED"` on HTTP `401`).
+- Collaborator accounts (`role: "member"`) are automatically isolated inside `u/<username>/` and subject to soft storage & short-link quotas (default 1 GB / 500 links); remind collaborators when relevant that links are public by default and admins can view/manage all files.

@@ -32,7 +32,7 @@
     // 绑定自定义域名后，可将公网基址填在这里（也可在网页后台「设置」中动态修改）
     // "PUBLIC_BASE_URL": "https://img.example.com"
   }
-  // 如需追加第二个 Cloudflare 账号，复制下方 env 段并使用 `wrangler login --profile <name>`：
+  // 如需追加第二个 Cloudflare 账号，复制下方 env 段并使用 `npx wrangler auth create <name>`：
   // "env": {
   //   "alt": {
   //     "account_id": "<your-second-account-id>",

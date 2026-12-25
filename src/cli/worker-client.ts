@@ -104,9 +104,12 @@ async function publicRequestJson<T>(
       (parsed && typeof parsed.error === 'string' ? parsed.error : '') ||
       text.slice(0, 200) ||
       `HTTP ${res.status}`;
+    const errCode =
+      (parsed && typeof parsed.code === 'string' ? parsed.code : undefined) ||
+      (res.status === 401 ? 'UNAUTHORIZED' : undefined);
     throw new CliError(`API error (${res.status}): ${msg}`, 3, {
       status: res.status,
-      code: parsed?.code,
+      ...(errCode ? { code: errCode } : {}),
     });
   }
   return parsed as T;
@@ -192,7 +195,13 @@ export class WorkerApiClient {
         (parsed && typeof parsed.error === 'string' ? parsed.error : '') ||
         text.slice(0, 200) ||
         `HTTP ${res.status}`;
-      throw new CliError(`API error (${res.status}): ${msg}`, 3);
+      const errCode =
+        (parsed && typeof parsed.code === 'string' ? parsed.code : undefined) ||
+        (res.status === 401 ? 'UNAUTHORIZED' : undefined);
+      throw new CliError(`API error (${res.status}): ${msg}`, 3, {
+        status: res.status,
+        ...(errCode ? { code: errCode } : {}),
+      });
     }
 
     return parsed as T;

@@ -137,8 +137,9 @@ export function resolveActiveProfile(requestedName?: string): CliProfile {
 
   if (!targetName) {
     throw new CliError(
-      'No profile configured. Run `cfbed setup` or `cfbed profile add <name> --url <url> --token <token>`.',
+      'Not logged in (no cfbed profile configured). Run `cfbed login <url>` (or set CFBED_URL + CFBED_TOKEN).',
       2,
+      { code: 'AUTH_REQUIRED' },
     );
   }
 
@@ -146,7 +147,9 @@ export function resolveActiveProfile(requestedName?: string): CliProfile {
   if (!profile) {
     const names = Object.keys(config.profiles);
     const hint = names.length ? ` Available profiles: ${names.join(', ')}` : '';
-    throw new CliError(`Profile "${targetName}" not found.${hint}`, 2);
+    throw new CliError(`Profile "${targetName}" not found.${hint}`, 2, {
+      code: names.length === 0 ? 'AUTH_REQUIRED' : 'PROFILE_NOT_FOUND',
+    });
   }
 
   return profile;

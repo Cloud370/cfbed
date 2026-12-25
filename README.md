@@ -116,6 +116,11 @@
 
 需要 **Node.js 22+** 与一个 Cloudflare 账号（免费层即含 10 GB R2 存储与每月千万级读操作）。
 
+> [!TIP]
+> **无需去 Cloudflare 后台手动创建 API Token 或勾选一堆权限！**
+> 只需要用 `npx wrangler login` 在浏览器点一下 OAuth 授权，就能完成自动建 R2 桶、下发 Secret、部署 Worker 与绑定自定义域名（SSH / VPS / 容器等无浏览器环境改用 `npx wrangler login --device`，完全免 `localhost` 回调）。
+> 如果让 AI 助手帮你部署，步骤也是完全解耦的：直接运行 `npm run setup -- --json`，未登录时会立刻返回结构化指引交由你单独授权，绝不卡死终端，也不会催你手配 API Token。
+
 ### 1. 克隆并准备配置
 
 ```bash
@@ -123,22 +128,24 @@ git clone https://github.com/Cloud370/cfbed.git
 cd cfbed
 cp wrangler.jsonc.example wrangler.jsonc
 npm install
-npx wrangler login
 ```
 
-按需修改 `wrangler.jsonc` 中的 `bucket_name` 与可选自定义域名 `routes`。
+按需修改 `wrangler.jsonc` 中的 `bucket_name` 与可选自定义域名 `routes`（单 Cloudflare 账号连 `account_id` 都可以不填）。
 
-### 2. 一键初始化并部署
+### 2. 一键授权 Cloudflare 并部署
 
 ```bash
+# 仅首次需要：浏览器一键 OAuth 授权（SSH / 容器环境用 `npx wrangler login --device`）
+npx wrangler login
+
 # 方式 A：使用自定义个人管理员密码
 npm run setup -- --password 'YourPassword123!'
 
-# 方式 B：交互输入（直接回车自动生成高熵随机密码）
+# 方式 B：交互输入（直接回车自动生成高熵随机密码；非交互/AI 模式可直接加 --json）
 npm run setup
 ```
 
-`setup` 会自动建好 R2 Bucket、生成独立 `VAULT_KEY`、通过临时 `--secrets-file` 下发凭据并部署 Worker，同时以 `0600` 权限写入本地 `.env` 与 `~/.config/cfbed/config.json`。
+`setup` 会自动检测登录状态、建好 R2 Bucket、生成独立 `VAULT_KEY`、通过临时 `--secrets-file` 下发凭据并部署 Worker，同时以 `0600` 权限写入本地 `.env` 与 `~/.config/cfbed/config.json`。`.env` 中的 `CLOUDFLARE_API_TOKEN` 纯属可选项（仅用于统计面板拉取本月 R2 读写次数），留空完全不影响部署与日常使用。
 
 如需全局使用 `cfbed` 命令：
 
@@ -179,7 +186,7 @@ npx skills add Cloud370/cfbed
 | **Node.js（优先）** | [`skills/cfbed/scripts/cfbed.mjs`](./skills/cfbed/scripts/cfbed.mjs) | 零 `node_modules`（可选 `sharp`） | 完整功能，支持本地 `--webp`/`--avif` 压缩与 `--via r2` 5 GiB 直传 |
 | **Python 3（兜底）** | [`skills/cfbed/scripts/cfbed.py`](./skills/cfbed/scripts/cfbed.py) | 零 `pip`（纯标准库） | 适用于无 Node.js 的服务器、容器或 AI 沙盒环境 |
 
-AI 助手遵循“**先 `whoami --json`，未登录才引导一次 `login`，登录一次长期复用**”的状态机，不会每次对话反复向你索要密码。
+AI 助手采用「**乐观直行 + 遇错再登录**」策略：日常直接执行上传、短链等目标命令（无需每次多跑一次 `whoami`），仅在返回 `AUTH_REQUIRED` / `UNAUTHORIZED` 鉴权异常时才触发一次解耦登录并在完成后自动重试。
 
 ---
 

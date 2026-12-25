@@ -31,8 +31,16 @@ echo "==> 1/5 安装依赖并构建 CLI"
 npm install
 npm run build
 
-echo "==> 2/5 检查 Wrangler OAuth 登录状态"
-WRANGLER_HIDE_BANNER=true ./node_modules/.bin/wrangler whoami
+echo "==> 2/5 检查 Wrangler OAuth 登录状态（无需手动配置 CF API Token 权限）"
+if [[ "$ACCOUNT" == "cloud" ]]; then
+  if ! WRANGLER_HIDE_BANNER=true ./node_modules/.bin/wrangler whoami --json >/dev/null 2>&1; then
+    echo "本机尚未登录 Cloudflare。无需手动创建 API Token，先运行以下任一命令完成浏览器 OAuth 授权：" >&2
+    echo "  本机终端：npx wrangler login" >&2
+    echo "  SSH / 容器：npx wrangler login --device" >&2
+    echo "登录完成后重新运行 $0 即可继续。" >&2
+    exit 3
+  fi
+fi
 
 echo "==> 3/5 初始化并部署账号: ${ACCOUNT}（自动建 R2 桶、下发单密码 Secret、写入本地 0600 Profile）"
 node dist/cli.js setup --account "$ACCOUNT"

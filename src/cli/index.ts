@@ -1267,7 +1267,7 @@ export async function runCli(argv: string[], options?: CliRuntimeOptions): Promi
       if (sub === 'create' || sub === 'add') {
         const displayName = positionals[2];
         if (!displayName) {
-          throw new CliError('Usage: cfbed user create <displayName> [--username alice] [--quota 500]', 2);
+          throw new CliError('Usage: cfbed user create <displayName> [--username alice] [--quota 1024]', 2);
         }
         const quotaRaw = getString(flags, 'quota');
         const res = await backend.createUser({
@@ -1347,7 +1347,13 @@ export function runMainEntry(options?: CliRuntimeOptions): void {
     const code = err instanceof CliError ? err.exitCode : 1;
     const message = err instanceof Error ? err.message : String(err);
     if (asJson) {
-      process.stderr.write(JSON.stringify({ ok: false, error: message, exitCode: code }) + '\n');
+      const extra =
+        err instanceof CliError && err.details && typeof err.details === 'object'
+          ? (err.details as Record<string, unknown>)
+          : {};
+      process.stderr.write(
+        JSON.stringify({ ok: false, error: message, exitCode: code, ...extra }) + '\n',
+      );
     } else {
       process.stderr.write(`error: ${message}\n`);
     }

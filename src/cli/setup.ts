@@ -72,6 +72,10 @@ function findProjectRoot(startDir = process.cwd()): string {
   throw new CliError(
     'Could not locate wrangler.jsonc. Copy wrangler.jsonc.example to wrangler.jsonc and configure your R2 bucket first.',
     2,
+    {
+      code: 'CONFIG_MISSING',
+      nextCommand: 'cp wrangler.jsonc.example wrangler.jsonc',
+    },
   );
 }
 
@@ -144,6 +148,112 @@ function findWranglerBin(projectRoot: string): string {
   return 'wrangler';
 }
 
+const WRANGLER_AUTH_ERROR_RE =
+  /not authenticated|CLOUDFLARE_API_TOKEN|wrangler login|Authentication error|auth profile|Not logged in/i;
+
+export function makeCfLoginError(account: string, retryCommand: string): CliError {
+  if (account === 'cloud') {
+    const loginCommand = 'npx wrangler login';
+    const headlessCommand = 'npx wrangler login --device';
+    return new CliError(
+      [
+        '本机尚未登录 Cloudflare。无需去后台手动创建 API Token 或勾选权限，直接用 Wrangler OAuth 一键授权即可：',
+        `  本机终端：${loginCommand}`,
+        `  SSH / 容器：${headlessCommand}`,
+        `授权完成后重新运行：${retryCommand}`,
+      ].join('\n'),
+      3,
+      {
+        code: 'CF_LOGIN_REQUIRED',
+        loginCommand,
+        headlessCommand,
+        retryCommand,
+      },
+    );
+  }
+  const loginCommand = `npx wrangler auth create ${account}`;
+  return new CliError(
+    [
+      `未检测到 Cloudflare 账号 "${account}" 的 Wrangler OAuth 登录。无需手动配置 API Token 权限，运行以下命令授权：`,
+      `  ${loginCommand}`,
+      `授权完成后重新运行：${retryCommand}`,
+    ].join('\n'),
+    3,
+    {
+      code: 'CF_LOGIN_REQUIRED',
+      loginCommand,
+      headlessCommand: loginCommand,
+      retryCommand,
+    },
+  );
+}
+
+interface WranglerAccountInfo {
+  id: string;
+  name: string;
+}
+
+interface WranglerWhoamiResult {
+  loggedIn: boolean;
+  viaToken?: boolean;
+  authType?: string;
+  accounts?: WranglerAccountInfo[];
+}
+
+export function checkWranglerAuth(
+  projectRoot: string,
+  account: string,
+  retryCommand: string,
+  apiToken?: string,
+): WranglerWhoamiResult {
+  const effectiveToken = apiToken?.trim() || process.env.CLOUDFLARE_API_TOKEN?.trim();
+  if (effectiveToken) {
+    return { loggedIn: true, viaToken: true, authType: 'API Token' };
+  }
+  if (account !== 'cloud') {
+    // wrangler whoami 不支持 --profile，命名账号交由后续 Wrangler 调用与错误拦截兜底
+    return { loggedIn: true, authType: `OAuth profile (${account})` };
+  }
+
+  const bin = findWranglerBin(projectRoot);
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  env.CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV = 'false';
+  env.WRANGLER_HIDE_BANNER = 'true';
+  delete env.CI;
+
+  const res = spawnSync(bin, ['whoami', '--json'], {
+    cwd: projectRoot,
+    env,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  const raw = (res.stdout || '').trim();
+  let parsed: { loggedIn?: boolean; authType?: string; accounts?: WranglerAccountInfo[] } | undefined;
+  try {
+    const start = raw.indexOf('{');
+    if (start >= 0) {
+      parsed = JSON.parse(raw.slice(start)) as {
+        loggedIn?: boolean;
+        authType?: string;
+        accounts?: WranglerAccountInfo[];
+      };
+    }
+  } catch {
+    parsed = undefined;
+  }
+
+  if (res.status !== 0 || parsed?.loggedIn !== true) {
+    throw makeCfLoginError(account, retryCommand);
+  }
+
+  return {
+    loggedIn: true,
+    authType: parsed.authType || 'OAuth Token',
+    accounts: Array.isArray(parsed.accounts) ? parsed.accounts : undefined,
+  };
+}
+
 function runWrangler(
   projectRoot: string,
   args: string[],
@@ -151,6 +261,7 @@ function runWrangler(
   secretsToMask: string[],
   accountId?: string,
   apiToken?: string,
+  retryCommand = 'npm run setup',
 ): { stdout: string; stderr: string } {
   const bin = findWranglerBin(projectRoot);
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -179,6 +290,9 @@ function runWrangler(
     let msg = (res.stderr || res.stdout || `wrangler exited with ${res.status}`).trim();
     for (const s of secretsToMask) {
       if (s) msg = msg.split(s).join('[hidden]');
+    }
+    if (!apiToken && !process.env.CLOUDFLARE_API_TOKEN?.trim() && WRANGLER_AUTH_ERROR_RE.test(msg)) {
+      throw makeCfLoginError(account, retryCommand);
     }
     throw new CliError(msg, 3);
   }
@@ -225,6 +339,7 @@ function ensureR2BucketExists(
   secretsToMask: string[],
   accountId?: string,
   apiToken?: string,
+  retryCommand = 'npm run setup',
 ): boolean {
   const listRes = runWrangler(
     projectRoot,
@@ -233,6 +348,7 @@ function ensureR2BucketExists(
     secretsToMask,
     accountId,
     apiToken,
+    retryCommand,
   );
   const existsRe = new RegExp(`^name:\\s+${bucketName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'm');
   if (existsRe.test(listRes.stdout)) {
@@ -245,6 +361,7 @@ function ensureR2BucketExists(
     secretsToMask,
     accountId,
     apiToken,
+    retryCommand,
   );
   return true;
 }
@@ -304,6 +421,7 @@ function deployWithSecrets(
       maskList,
       deployment.accountId,
       envValues.CLOUDFLARE_API_TOKEN?.trim() || undefined,
+      account === 'cloud' ? 'npm run deploy' : `npm run deploy -- --account ${account}`,
     );
     const combined = `${res.stdout}\n${res.stderr}`;
     const urlMatch = combined.match(/https:\/\/[a-zA-Z0-9.-]+\.workers\.dev/);
@@ -325,12 +443,63 @@ export async function runSetupCommand(opts: {
   token?: string;
   publicUrl?: string;
   skipDeploy?: boolean;
+  checkOnly?: boolean;
   json?: boolean;
 }): Promise<Record<string, unknown>> {
   const projectRoot = findProjectRoot();
   const deployment = resolveDeployment(projectRoot, opts.account);
   const envFile = dotenvPath(projectRoot, opts.account);
   const current = readDotenv(envFile);
+  const retryCmd =
+    opts.account === 'cloud' ? 'npm run setup' : `npm run setup -- --account ${opts.account}`;
+
+  let resolvedAccountId = deployment.accountId || current.CLOUDFLARE_ACCOUNT_ID || '';
+  if (!opts.skipDeploy) {
+    const auth = checkWranglerAuth(
+      projectRoot,
+      opts.account,
+      retryCmd,
+      current.CLOUDFLARE_API_TOKEN?.trim() || undefined,
+    );
+    if (!resolvedAccountId && auth.accounts) {
+      if (auth.accounts.length === 1) {
+        resolvedAccountId = auth.accounts[0]!.id;
+      } else if (auth.accounts.length > 1) {
+        const list = auth.accounts.map((a) => `${a.name} (${a.id})`).join(', ');
+        throw new CliError(
+          `当前 Cloudflare 登录包含多个账号，请在 wrangler.jsonc 中填写 "account_id" 后重跑 ${retryCmd}。可选账号：${list}`,
+          2,
+          { code: 'ACCOUNT_ID_REQUIRED', accounts: auth.accounts },
+        );
+      }
+    }
+    if (opts.checkOnly) {
+      return {
+        ok: true,
+        checkOnly: true,
+        ready: true,
+        account: opts.account,
+        worker: deployment.name,
+        bucket: deployment.bucketName,
+        accountId: resolvedAccountId || null,
+        authType: auth.authType || 'OAuth Token',
+        hasEnvFile: fs.existsSync(envFile),
+        customDomainUrl: deployment.customDomainUrl || null,
+      };
+    }
+  } else if (opts.checkOnly) {
+    return {
+      ok: true,
+      checkOnly: true,
+      ready: true,
+      account: opts.account,
+      worker: deployment.name,
+      bucket: deployment.bucketName,
+      accountId: resolvedAccountId || null,
+      hasEnvFile: fs.existsSync(envFile),
+      customDomainUrl: deployment.customDomainUrl || null,
+    };
+  }
 
   let adminToken = opts.token?.trim() || '';
   let generatedToken = false;
@@ -360,12 +529,17 @@ export async function runSetupCommand(opts: {
   const vaultKey = current.VAULT_KEY?.trim() || randomToken('cfbv_', 32);
   const generatedVaultKey = !current.VAULT_KEY?.trim();
 
+  const effectiveDeployment = {
+    ...deployment,
+    accountId: resolvedAccountId || deployment.accountId,
+  };
+
   const envValues: Record<string, string> = {
     ...current,
     ADMIN_TOKEN: adminToken,
     VAULT_KEY: vaultKey,
     SIGNING_SECRET: current.SIGNING_SECRET || '',
-    CLOUDFLARE_ACCOUNT_ID: deployment.accountId || current.CLOUDFLARE_ACCOUNT_ID || '',
+    CLOUDFLARE_ACCOUNT_ID: effectiveDeployment.accountId || '',
     CLOUDFLARE_API_TOKEN: current.CLOUDFLARE_API_TOKEN || '',
     CFBED_PUBLIC_BASE_URL:
       opts.publicUrl?.trim().replace(/\/+$/, '') ||
@@ -383,10 +557,11 @@ export async function runSetupCommand(opts: {
       deployment.bucketName,
       opts.account,
       [adminToken, vaultKey, envValues.CLOUDFLARE_API_TOKEN || ''],
-      deployment.accountId,
+      effectiveDeployment.accountId,
       envValues.CLOUDFLARE_API_TOKEN || undefined,
+      retryCmd,
     );
-    deployedUrl = deployWithSecrets(projectRoot, opts.account, envValues, deployment);
+    deployedUrl = deployWithSecrets(projectRoot, opts.account, envValues, effectiveDeployment);
     if (!envValues.CFBED_PUBLIC_BASE_URL) {
       envValues.CFBED_PUBLIC_BASE_URL = deployedUrl;
     }
@@ -428,6 +603,15 @@ export async function runDeployCommand(opts: { account: string }): Promise<Recor
   const deployment = resolveDeployment(projectRoot, opts.account);
   const envFile = dotenvPath(projectRoot, opts.account);
   const envValues = readDotenv(envFile);
+  const retryCmd =
+    opts.account === 'cloud' ? 'npm run deploy' : `npm run deploy -- --account ${opts.account}`;
+
+  checkWranglerAuth(
+    projectRoot,
+    opts.account,
+    retryCmd,
+    envValues.CLOUDFLARE_API_TOKEN?.trim() || undefined,
+  );
 
   let generatedVault = false;
   if (!envValues.VAULT_KEY?.trim()) {

@@ -89,11 +89,17 @@
 
 Requires **Node.js 22+** and a Cloudflare account (the free tier includes 10 GB R2 storage and 10M Class B reads/month).
 
+> [!TIP]
+> **No manual Cloudflare API Token or permission checklist required.**
+> A single OAuth sign-in via `npx wrangler login` (or `npx wrangler login --device` over SSH/VPS/containers) covers R2 bucket creation, secrets upload, Worker deployment, and custom domains. Both humans and AI agents can also run `npm run setup -- --json` directly — if Cloudflare auth is missing, it fails fast with a decoupled `CF_LOGIN_REQUIRED` prompt instead of blocking or asking for manual API tokens.
+
 ```bash
 git clone https://github.com/Cloud370/cfbed.git
 cd cfbed
 cp wrangler.jsonc.example wrangler.jsonc
 npm install
+
+# One-time Cloudflare OAuth login (use `--device` over SSH/containers)
 npx wrangler login
 
 # Deploy with your own custom admin password (or omit --password to auto-generate)
@@ -115,7 +121,7 @@ Add `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` (and optional comma-separated `GI
 
 ## Agent Skill & CLI
 
-Install the dual-runtime Skill (zero-dependency Node.js CLI + Python 3 stdlib fallback):
+Install the dual-runtime Skill (zero-dependency Node.js CLI + Python 3 stdlib fallback). Agents run target commands directly without an extra pre-flight `whoami` call, and only trigger the decoupled one-time login flow on `AUTH_REQUIRED` / `UNAUTHORIZED` errors:
 
 ```bash
 npx skills add Cloud370/cfbed

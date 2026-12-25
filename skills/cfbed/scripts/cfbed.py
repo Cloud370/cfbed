@@ -63,9 +63,10 @@ VALUE_FLAGS = {
 
 
 class CliError(Exception):
-    def __init__(self, message: str, exit_code: int = 1):
+    def __init__(self, message: str, exit_code: int = 1, details: dict | None = None):
         super().__init__(message)
         self.exit_code = exit_code
+        self.details = details or {}
 
 
 def detect_mime(name: str) -> str:
@@ -168,14 +169,19 @@ def resolve_profile(requested: str | None = None) -> dict:
     name = (requested or os.environ.get("CFBED_PROFILE") or cfg.get("defaultProfile") or "").strip()
     if not name:
         raise CliError(
-            "No profile configured. Run `cfbed login <url>` or `cfbed profile add <name> --url <url> --token <token>`.",
+            "Not logged in (no cfbed profile configured). Run `cfbed login <url>` (or set CFBED_URL + CFBED_TOKEN).",
             2,
+            {"code": "AUTH_REQUIRED"},
         )
     prof = cfg["profiles"].get(name)
     if not prof:
         avail = ", ".join(cfg["profiles"].keys())
         hint = f" Available profiles: {avail}" if avail else ""
-        raise CliError(f'Profile "{name}" not found.{hint}', 2)
+        raise CliError(
+            f'Profile "{name}" not found.{hint}',
+            2,
+            {"code": "AUTH_REQUIRED" if not cfg["profiles"] else "PROFILE_NOT_FOUND"},
+        )
     return prof
 
 
@@ -389,12 +395,20 @@ def api_request(
         raise
     except urllib.error.HTTPError as exc:
         body_text = exc.read().decode("utf-8", errors="replace")
+        err_code = None
         try:
             parsed = json.loads(body_text)
             msg = parsed.get("error") if isinstance(parsed, dict) else ""
+            if isinstance(parsed, dict) and isinstance(parsed.get("code"), str):
+                err_code = parsed["code"]
         except Exception:
             msg = ""
-        raise CliError(f"API error ({exc.code}): {msg or body_text[:200] or f'HTTP {exc.code}'}", 3)
+        if not err_code and exc.code == 401:
+            err_code = "UNAUTHORIZED"
+        details = {"status": exc.code}
+        if err_code:
+            details["code"] = err_code
+        raise CliError(f"API error ({exc.code}): {msg or body_text[:200] or f'HTTP {exc.code}'}", 3, details)
     except urllib.error.URLError as exc:
         raise CliError(f"Failed to reach {endpoint}: {exc.reason}", 3)
 
@@ -1088,7 +1102,7 @@ def main(argv: list[str]) -> None:
             return
         if sub in ("create", "add"):
             if len(pos) < 3:
-                raise CliError("Usage: cfbed.py user create <displayName> [--username alice] [--quota 500]", 2)
+                raise CliError("Usage: cfbed.py user create <displayName> [--username alice] [--quota 1024]", 2)
             body = {"displayName": pos[2]}
             if get_str(flags, "username"):
                 body["username"] = get_str(flags, "username")
@@ -1154,7 +1168,10 @@ if __name__ == "__main__":
         main(sys.argv[1:])
     except CliError as err:
         if as_json_flag:
-            sys.stderr.write(json.dumps({"ok": False, "error": str(err), "exitCode": err.exit_code}, ensure_ascii=False) + "\n")
+            payload = {"ok": False, "error": str(err), "exitCode": err.exit_code}
+            if err.details:
+                payload.update(err.details)
+            sys.stderr.write(json.dumps(payload, ensure_ascii=False) + "\n")
         else:
             sys.stderr.write(f"error: {err}\n")
         sys.exit(err.exit_code)

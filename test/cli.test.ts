@@ -7,6 +7,8 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli/index.js';
+import { CliError } from '../src/cli/config.js';
+import { makeCfLoginError } from '../src/cli/setup.js';
 import type { WorkerEnv } from '../src/worker/env.js';
 import worker from '../src/worker/index.js';
 import { invalidatePolicyCache } from '../src/worker/policy.js';
@@ -366,5 +368,87 @@ describe('CLI (Node.js + Python 3 fallback) <-> Worker full HTTP integration', (
 
     expect((await pyExec(['rm', up.object.key])).ok).toBe(true);
     expect((await pyExec(['link', 'delete', 'pydoc'])).ok).toBe(true);
+  });
+
+  it('emits structured AUTH_REQUIRED and UNAUTHORIZED errors in Node & Python CLIs for lazy auth fallback', async () => {
+    const emptyCfg = path.join(tmpDir, 'nonexistent-config.json');
+
+    // 1. Node CLI: no profile -> AUTH_REQUIRED (exitCode 2)
+    const prevCfg = process.env.CFBED_CONFIG;
+    process.env.CFBED_CONFIG = emptyCfg;
+    try {
+      await expect(runCli(['ls', '--json'])).rejects.toMatchObject({
+        name: 'CliError',
+        exitCode: 2,
+        details: { code: 'AUTH_REQUIRED' },
+      });
+
+      // Node CLI: invalid token -> UNAUTHORIZED + status 401 (exitCode 3)
+      process.env.CFBED_URL = baseUrl;
+      process.env.CFBED_TOKEN = 'wrong-token-123';
+      try {
+        await expect(runCli(['ls', '--json'])).rejects.toMatchObject({
+          name: 'CliError',
+          exitCode: 3,
+          details: { status: 401, code: 'UNAUTHORIZED' },
+        });
+      } finally {
+        delete process.env.CFBED_URL;
+        delete process.env.CFBED_TOKEN;
+      }
+    } finally {
+      process.env.CFBED_CONFIG = prevCfg;
+    }
+
+    // 2. Python CLI: no profile -> JSON stderr contains code=AUTH_REQUIRED
+    const pyNoAuth = await execFileAsync('python3', [pyScript, 'ls', '--json'], {
+      env: { ...process.env, CFBED_CONFIG: emptyCfg, CFBED_URL: '', CFBED_TOKEN: '' },
+      encoding: 'utf8',
+    }).then(
+      () => null,
+      (err: { code?: number; stderr?: string }) => err,
+    );
+    expect(pyNoAuth?.code).toBe(2);
+    const pyNoAuthJson = JSON.parse(pyNoAuth?.stderr || '{}') as Record<string, unknown>;
+    expect(pyNoAuthJson.ok).toBe(false);
+    expect(pyNoAuthJson.code).toBe('AUTH_REQUIRED');
+
+    // Python CLI: invalid token -> JSON stderr contains code=UNAUTHORIZED, status=401
+    const pyBadTok = await execFileAsync('python3', [pyScript, 'ls', '--json'], {
+      env: {
+        ...process.env,
+        CFBED_CONFIG: emptyCfg,
+        CFBED_URL: baseUrl,
+        CFBED_TOKEN: 'wrong-token-123',
+      },
+      encoding: 'utf8',
+    }).then(
+      () => null,
+      (err: { code?: number; stderr?: string }) => err,
+    );
+    expect(pyBadTok?.code).toBe(3);
+    const pyBadTokJson = JSON.parse(pyBadTok?.stderr || '{}') as Record<string, unknown>;
+    expect(pyBadTokJson.ok).toBe(false);
+    expect(pyBadTokJson.code).toBe('UNAUTHORIZED');
+    expect(pyBadTokJson.status).toBe(401);
+
+    // 3. Decoupled Cloudflare OAuth login error details (no manual API token nag)
+    const cloudErr = makeCfLoginError('cloud', 'npm run setup');
+    expect(cloudErr).toBeInstanceOf(CliError);
+    expect(cloudErr.exitCode).toBe(3);
+    expect(cloudErr.details).toEqual({
+      code: 'CF_LOGIN_REQUIRED',
+      loginCommand: 'npx wrangler login',
+      headlessCommand: 'npx wrangler login --device',
+      retryCommand: 'npm run setup',
+    });
+
+    const altErr = makeCfLoginError('alt', 'npm run setup -- --account alt');
+    expect(altErr.details).toEqual({
+      code: 'CF_LOGIN_REQUIRED',
+      loginCommand: 'npx wrangler auth create alt',
+      headlessCommand: 'npx wrangler auth create alt',
+      retryCommand: 'npm run setup -- --account alt',
+    });
   });
 });
