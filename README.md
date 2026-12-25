@@ -1,108 +1,202 @@
-# cfbed
+<div align="center">
 
-极简、零数据库的 Cloudflare R2 个人图床、短链映射与 AI 友好的双运行时 CLI。
+<img src="./public/favicon.svg" width="64" height="64" alt="cfbed logo" />
 
-只依赖 **1 个 R2 Bucket + 1 个 Worker + Static Assets**——不用 D1、不用 KV、不用构建前端框架，尽量吃满 Cloudflare 免费额度，兼顾博客配图、GitHub PR 录屏（MP4 / WebM / GIF）、外链管控、短链分享，以及和朋友/团队一起轻协作。
+<h1>cfbed</h1>
 
-## 为什么做它
+<p><strong>零数据库的 Cloudflare R2 个人图床、短链映射与双运行时 AI CLI。</strong><br />只需 1 个 R2 存储桶与 1 个 Worker，无需 D1/KV，优雅兼顾日常博客、PR 录屏、多人轻协作与 AI 助手自动上传。</p>
 
-- **零数据库**：路径本身就是分组（`blog/2026-12/cover.webp`、`pr/demo.mp4`、`u/alice/...`），配置、短链与协作者以独立小 JSON 存在 `_cfbed/` 前缀下，O(1) 读写、无写冲突。
-- **自定义密码，改密无痛**：管理员登录密码 `ADMIN_TOKEN` 支持直接设成你顺手的个人密码；背后由 `setup` 自动生成独立的 `VAULT_KEY`（AES-256-GCM 加密与 HMAC 签名派生），日后随时更换管理员密码也不会作废已有协作者密钥或临时签名外链。
-- **极简双角色协作（密钥用户 + GitHub OAuth 统一）**：
-  - **管理员（`admin`）**：全站可见、不限空间与短链。
-  - **协作者（`member`）**：无论是后台新建的密钥用户还是 GitHub 登录的开发者，统一使用 `cfbu_<id>.<secret>` 令牌，自动隔离在 `u/<username>/` 目录，受可配置的**单人空间软限额**（默认 500 MB）与**短链条数软上限**（默认 50 条）约束。
-  - 管理员在后台随时可查看/复制、重置、禁用或删除协作者（支持一键顺带清空该用户目录）。
-- **跨网络 CLI 登录 & AI Agent Skill**：
-  - `cfbed login <url>` 采用 R2 阅后即焚一次性票据，**完全不依赖 `127.0.0.1` 回调**——本机、远程 SSH/VPS、Docker 容器和 AI 对话里都能一次登录永久复用。
-  - 内置 `skills/cfbed/` 标准 Skill 包，支持 **`npx skills add <owner>/<repo>`** 一键安装，附带**零依赖 Node.js CLI**（优先）与 **Python 3 纯标准库 CLI**（兜底）。
-- **媒体与安全细节一步到位**：
-  - 完整支持 PNG / JPG / WebP / AVIF / GIF / SVG 与 MP4 / WebM（Worker 原生 `Range 206` 拖动播放 + 95 MiB 流式上传；CLI 可选 `--via r2` 直传最大 5 GiB）。
-  - SVG / HTML 等非安全内联格式自动附带 `Content-Security-Policy: sandbox` 隔离，防止同域 XSS。
-  - 静态管理页与 `/api.md` 通过 Workers Static Assets 直出，打开后台不消耗 Worker 请求额度。
+<p>
+  <strong>简体中文</strong> ·
+  <a href="./docs/README.en.md">English</a>
+</p>
 
-## 快速部署（3 分钟上线）
+<p>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-1a1a18?style=flat-square" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/Cloudflare-Workers_%2B_R2-d4542a?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers and R2" />
+  <img src="https://img.shields.io/badge/Database-Zero_(Pure_R2)-2f7a4d?style=flat-square" alt="Zero Database" />
+  <img src="https://img.shields.io/badge/CLI-Node.js_%2B_Python_3-3474e2?style=flat-square" alt="Dual Runtime CLI" />
+  <img src="https://img.shields.io/badge/Agent_Skill-npx_skills-63636d?style=flat-square" alt="Agent Skill" />
+</p>
 
-### 1. 准备配置
+<p>
+  <a href="#核心亮点">核心亮点</a> ·
+  <a href="#界面预览">界面预览</a> ·
+  <a href="#快速部署">快速部署</a> ·
+  <a href="#agent-skill与双运行时-cli">Agent Skill</a> ·
+  <a href="#常用-cli-命令">CLI 命令</a> ·
+  <a href="#架构设计">架构设计</a>
+</p>
+
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./.github/readme/hero-dark.webp" />
+  <source media="(prefers-color-scheme: light)" srcset="./.github/readme/hero-light.webp" />
+  <img src="./.github/readme/hero-light.webp" width="100%" alt="cfbed 图库管理界面预览" />
+</picture>
+
+<sub>自动适配 GitHub 浅色 / 深色主题 · 零构建原生前端，经 Cloudflare Static Assets 免费直出（打开后台 0 Worker 消耗）。</sub>
+
+</div>
+
+---
+
+## 核心亮点
+
+很多自建图床要么重度依赖数据库和容器，要么只给个裸接口不好管理。`cfbed` 把整套能力压进 **单 Worker + 纯 R2 对象存储** 里，既轻巧又顺手：
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>零数据库，路径即分组</strong><br />
+      不用 D1，也不用 KV。对象路径第一级就是分组（如 <code>blog/</code>、<code>pr/</code>、<code>private/</code>、<code>u/alice/</code>），策略、短链与协作者以独立小 JSON 存在 <code>_cfbed/</code> 下，O(1) 读写、无写冲突。
+    </td>
+    <td width="50%" valign="top">
+      <strong>自定义个人密码 + 独立 VAULT_KEY</strong><br />
+      管理员登录密码 <code>ADMIN_TOKEN</code> 可以设成顺手的个人密码；<code>setup</code> 会自动生成独立的 <code>VAULT_KEY</code>（AES-256-GCM 加密与签名派生），日后随时改密码也不会作废协作者密钥或历史签名外链。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>统一协作者与 GitHub OAuth</strong><br />
+      手工创建的密钥用户与 GitHub OAuth 登录用户共用同一套 <code>cfbu_</code> 令牌与 <code>u/&lt;name&gt;/</code> 目录隔离，默认单人 <strong>1 GB</strong> 空间软限额与 <strong>500 条</strong>短链上限（管理员不限），后台随时可查看、复制、重置或一键清文件删除。
+    </td>
+    <td width="50%" valign="top">
+      <strong>跨网络 CLI 登录 + 双运行时 Agent Skill</strong><br />
+      <code>cfbed login &lt;url&gt;</code> 基于 R2 阅后即焚票据，不依赖 <code>127.0.0.1</code> 回调，本机、SSH/VPS 与容器均可一次登录长期复用；通过 <code>npx skills add</code> 即可为 AI 助手装上零依赖 Node.js（优先）+ Python 3（兜底）CLI。
+    </td>
+  </tr>
+</table>
+
+---
+
+## 界面预览
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="./.github/readme/detail-dark.webp" />
+        <source media="(prefers-color-scheme: light)" srcset="./.github/readme/detail-light.webp" />
+        <img src="./.github/readme/detail-light.webp" width="100%" alt="媒体详情面板与临时签名短链工具" />
+      </picture>
+      <br />
+      <sub><strong>媒体详情与外链工具</strong> · 快捷复制、分段时长临时签名、代理短链与权限管控分区清晰</sub>
+    </td>
+    <td width="50%" align="center">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="./.github/readme/collab-dark.webp" />
+        <source media="(prefers-color-scheme: light)" srcset="./.github/readme/collab-light.webp" />
+        <img src="./.github/readme/collab-light.webp" width="100%" alt="统一协作者与软配额管理面板" />
+      </picture>
+      <br />
+      <sub><strong>统一协作者管理</strong> · GitHub 与密钥用户统一视图、目录用量、查看/重置密钥与 1 GB 默认软限额</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><strong>查看更多预览：短链映射与自定义下拉组件</strong></summary>
+<br />
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./.github/readme/links-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="./.github/readme/links-light.webp" />
+    <img src="./.github/readme/links-light.webp" width="90%" alt="短链映射与自定义有效期下拉菜单" />
+  </picture>
+  <br />
+  <sub>外部网址默认 <code>302</code> 跳转，站内图片/视频默认 <code>proxy</code> 直出，支持自定义短码、到期时间与实时启停开关。</sub>
+</p>
+</details>
+
+---
+
+## 快速部署
+
+需要 **Node.js 22+** 与一个 Cloudflare 账号（免费层即含 10 GB R2 存储与每月千万级读操作）。
+
+### 1. 克隆并准备配置
 
 ```bash
-git clone <your-repo-url> cfbed
+git clone https://github.com/Cloud370/cfbed.git
 cd cfbed
 cp wrangler.jsonc.example wrangler.jsonc
 npm install
+npx wrangler login
 ```
 
-按需编辑 `wrangler.jsonc` 中的 `bucket_name` 与可选自定义域名 `routes`（本机需先执行一次 `npx wrangler login`）。
+按需修改 `wrangler.jsonc` 中的 `bucket_name` 与可选自定义域名 `routes`。
 
 ### 2. 一键初始化并部署
 
 ```bash
-# 方式 A：设置自定义个人管理员密码
+# 方式 A：使用自定义个人管理员密码
 npm run setup -- --password 'YourPassword123!'
 
-# 方式 B：交互输入（或直接回车自动生成随机高熵密码）
+# 方式 B：交互输入（直接回车自动生成高熵随机密码）
 npm run setup
 ```
 
-`setup` 会自动完成：
-1. 检查并创建 R2 Bucket；
-2. 自动生成并持久化独立加密密钥 `VAULT_KEY`；
-3. 通过临时 `--secrets-file` 下发凭据并部署 Worker（命令行不留明文）；
-4. 以 `0600` 权限保存本地 `.env` 与 `~/.config/cfbed/config.json` 默认 Profile。
+`setup` 会自动建好 R2 Bucket、生成独立 `VAULT_KEY`、通过临时 `--secrets-file` 下发凭据并部署 Worker，同时以 `0600` 权限写入本地 `.env` 与 `~/.config/cfbed/config.json`。
 
-安装全局 `cfbed` 命令：
+如需全局使用 `cfbed` 命令：
 
 ```bash
 npm run build
 npm link
 ```
 
-## 可选：开启 GitHub OAuth 协作登录
+### 可选：开启 GitHub OAuth 协作登录
 
-如果希望朋友或开发者直接用 GitHub 账号登录并获得自己的 `u/<github-login>/` 目录：
-
-1. 在 GitHub **Settings → Developer settings → OAuth Apps → New OAuth App** 创建应用：
+1. 在 GitHub [New OAuth App](https://github.com/settings/applications/new) 新建应用：
    - **Homepage URL**：`https://<你的域名>`
    - **Authorization callback URL**：`https://<你的域名>/api/auth/github/callback`
-2. 将得到的凭据写入本地 `.env`：
+2. 将凭据追加到本地 `.env` 后运行 `npm run deploy`：
    ```env
    GITHUB_CLIENT_ID=Ov23li...
    GITHUB_CLIENT_SECRET=...
-   # 可选：只允许指定 GitHub 用户名登录（逗号分隔，留空则不限制）
-   GITHUB_ALLOWED_USERS=alice,bob
+   # 可选：逗号分隔的 GitHub 用户名白名单；留空则允许任意 GitHub 账号按默认软限额协作
+   GITHUB_ALLOWED_USERS=
    ```
-3. 运行 `npm run deploy` 即可生效。未配置时，登录页自动隐藏 GitHub 登录按钮，保持极简界面。
 
-## 给 AI 助手装上 Skill（`npx skills`）
+未配置时，登录页自动隐藏 GitHub 按钮，保持纯密码极简界面。
 
-本仓库直接遵循标准 Skill 目录结构（`skills/cfbed/`），内置 **Node.js（优先）+ Python 3（兜底）** 两份零依赖便携脚本：
+---
+
+## Agent Skill 与双运行时 CLI
+
+仓库内置标准 Agent Skill（[`skills/cfbed/`](./skills/cfbed/)），支持直接通过 `npx skills` 安装到你的 AI 编码助手：
 
 ```bash
-npx skills add <owner>/<repo>
+npx skills add Cloud370/cfbed
 ```
 
-也可以直接复制目录到本机 Skills 路径（例如 `~/.agents/skills/cfbed`）或运行 `npm run pack:skill` 打包带走。
+内置两份**零外部依赖**的单文件便携脚本，共用 `~/.config/cfbed/config.json`（`0600`）与一致的 `--json` 协议：
 
-AI 在首次使用时会自动执行 `whoami --json` 检查登录态：
-- 本机已登录 → 直接上传/查图/建短链，不重复索要密码；
-- 尚未登录 → 引导一次性 `cfbed login <你的域名>`（支持非阻塞 `--start`/`--complete` 跨网络网页确认或 `--token` 直填），登录一次后写入 `~/.config/cfbed/config.json`（`0600`）长期复用。
+| 运行时 | 脚本路径 | 依赖 | 特点 |
+| :--- | :--- | :--- | :--- |
+| **Node.js（优先）** | [`skills/cfbed/scripts/cfbed.mjs`](./skills/cfbed/scripts/cfbed.mjs) | 零 `node_modules`（可选 `sharp`） | 完整功能，支持本地 `--webp`/`--avif` 压缩与 `--via r2` 5 GiB 直传 |
+| **Python 3（兜底）** | [`skills/cfbed/scripts/cfbed.py`](./skills/cfbed/scripts/cfbed.py) | 零 `pip`（纯标准库） | 适用于无 Node.js 的服务器、容器或 AI 沙盒环境 |
+
+AI 助手遵循“**先 `whoami --json`，未登录才引导一次 `login`，登录一次长期复用**”的状态机，不会每次对话反复向你索要密码。
+
+---
 
 ## 常用 CLI 命令
 
-所有命令均支持 `--json` 与 `--help`（完整接口文档也可在部署后直接访问 `https://<你的域名>/api.md`）：
+所有命令均支持 `--json` 与 `--help`，部署后也可直接访问 `https://<你的域名>/api.md` 查阅完整 HTTP 接口文档：
 
 ```bash
-# 登录（支持跨网络浏览器/GitHub 授权，或直接填密码/协作者密钥）
+# 跨网络一键登录（支持网页/GitHub 确认、AI 非阻塞 --start/--complete 或 --token 直填）
 cfbed login https://img.example.com
-cfbed login https://img.example.com --token '<密码或密钥>'
+cfbed login https://img.example.com --token '<密码或协作者密钥>'
 cfbed whoami --json
 
-# 上传单张或多张媒体（可选 --webp 本地压缩、--shorten 顺手建短链）
+# 上传单张或多张媒体（PNG/JPG/WebP/GIF/SVG/MP4/WebM，支持 URL 与标准输入）
 cfbed up ./cover.png -g blog --webp
 cfbed up ./a.png ./b.png -g blog -f markdown
 cfbed up ./demo.mp4 -g pr --shorten -f html
-
-# 从 URL 或管道上传
-cfbed up https://example.com/banner.png -g ai
 cat shot.png | cfbed up - --ext png -g ai -f markdown
 
 # 浏览、移动分组、外链控制与临时签名
@@ -116,46 +210,53 @@ cfbed link create https://example.com/docs --slug docs --note "文档"
 cfbed link create pr/2026-12/demo-xyz.mp4 --slug demo
 cfbed link list
 
-# 统计与外链防盗链策略
+# 容量统计与外链/配额策略
 cfbed stats
 cfbed policy set --referers "blog.example.com,*.example.com" --allow-empty-referer true
-cfbed policy set --member-quota-mb 500 --member-max-links 50
+cfbed policy set --member-quota-mb 1024 --member-max-links 500
 
 # 统一协作者管理（仅管理员）
-cfbed user create "Alice" --username alice --quota 500
+cfbed user create "Alice" --username alice --quota 1024
 cfbed user list
 cfbed user secret <userId>
 cfbed user reset <userId>
 cfbed user remove <userId> --purge-files
 ```
 
-无 Node.js 环境时，直接将 `cfbed` 替换为 `python3 skills/cfbed/scripts/cfbed.py`，配置与 `--json` 输出结构完全一致。
+> [!TIP]
+> 上传超过 95 MiB 的超大视频或批量迁移时，可给 Profile 补充 R2 S3 密钥并使用 `--via r2` 走纯客户端 AWS SigV4 直连 R2（0 Worker 请求消耗，最高支持 5 GiB）。
 
-如需 0 Worker 请求消耗上传超大文件（最高 5 GiB），可给 Profile 配置 R2 S3 密钥并加上 `--via r2`：
+---
 
-```bash
-cfbed profile add r2fast --mode r2 \
-  --account-id <ACCOUNT_ID> \
-  --bucket cfbed-media \
-  --r2-key <R2_ACCESS_KEY_ID> \
-  --r2-secret <R2_SECRET_ACCESS_KEY> \
-  --public-url https://img.example.com
-cfbed up ./huge-demo.mp4 -p r2fast
+## 架构设计
+
+```mermaid
+flowchart LR
+  Browser["Web 面板 (零构建 Static Assets)\n0 Worker 请求消耗"] -->|Bearer / OAuth| Worker["单 Cloudflare Worker\n鉴权 · 防盗链 · Range 206 · SVG 沙盒 · 短链"]
+  CLI["双运行时 CLI / Agent Skill\nNode.js (cfbed.mjs) · Python 3 (cfbed.py)"] -->|HTTPS API| Worker
+  CLI -.->|"可选 --via r2 (SigV4 直传)"| R2
+  Worker --> R2["单一 Cloudflare R2 Bucket\n媒体文件 · _cfbed/policy · links · users · cli-auth"]
 ```
+
+- **强一致外链管控**：公开文件返回缓存前先经 R2 `HEAD` 核验 `disabled` / `visibility` / `ETag`，转私有、禁用或删除在全球节点即时生效。
+- **媒体安全细节**：MP4 / WebM 原生支持 `Range 206` 分段拖动与 95 MiB 流式透传；SVG 等可执行脚本类型自动附带 `Content-Security-Policy: sandbox` 防止同域 XSS。
+- **原子并发安全**：CLI 一次性授权票据与协作者目录认领均基于 R2 ETag 条件写入（CAS），杜绝并发重放与同名继承前任文件。
+
+---
 
 ## 本地开发与验证
 
 ```bash
-# 启动本地开发 Worker（无需联网 R2）
+# 本地启动开发 Worker
 npm run dev -- --var ADMIN_TOKEN:local-dev-pass
 
-# 全套检查：TypeScript + CLI/Skill 构建 + Vitest 单元测试 + Python 语法检查 + Wrangler dry-run
+# 全套质量检查：TypeScript + CLI/Skill 构建 + 23 项单元/集成测试 + Python 语法 + Wrangler dry-run
 npm run check
 
-# 对已部署实例运行全链路验收（测试完毕自动清理临时数据）
+# 对已部署实例执行全链路功能验收（自动清理测试数据）
 npm run smoke
 ```
 
 ## License
 
-[MIT](./LICENSE)
+基于 [MIT License](./LICENSE) 开源。

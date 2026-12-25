@@ -443,7 +443,7 @@ set 选项:
 
 子命令（仅管理员）:
   list
-  create <displayName> [--username alice] [--quota 500]
+  create <displayName> [--username alice] [--quota 1024]
   secret <userId>              解密并查看协作者密钥与一键登录命令
   reset <userId>               重置协作者密钥，旧令牌立即失效
   disable <userId>

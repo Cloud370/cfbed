@@ -118,7 +118,7 @@ curl -fsS -X POST -H "Authorization: Bearer $TOKEN" \
   - `memberQuotaMb`: 协作者默认空间软限额（MB，`0` 表示不限制）
   - `memberMaxLinks`: 协作者默认短链软上限（`0` 关闭，`-1` 不限）
 - `GET /api/users` — 列举全部协作者（含手动密钥用户与 GitHub 用户）及各自 `u/<username>/` 文件数与体积。
-- `POST /api/users` — 创建手动密钥协作者：`{ "displayName": "Alice", "username"?: "alice", "quotaMb"?: 500 }`，返回明文 `token` 与 `user`。
+- `POST /api/users` — 创建手动密钥协作者：`{ "displayName": "Alice", "username"?: "alice", "quotaMb"?: 1024 }`，返回明文 `token` 与 `user`。
 - `GET /api/users/{id}/secret` — 解密并查看协作者密钥（依赖独立 `VAULT_KEY`）。
 - `POST /api/users/{id}/rotate` — 重置协作者密钥，旧令牌立即失效。
 - `PATCH /api/users/{id}` — 启用/禁用协作者、修改展示名或单人空间限额（`quotaMb: null` 恢复继承默认）。

@@ -66,8 +66,10 @@ function submit(form, action) {
     if (!control?.disabled) run(() => action(form), control);
   });
 }
-function modal(title, content, style = '') {
-  $('modal-title').textContent = title;
+function modal(title, content, style = '', titleBadges = null) {
+  const titleEl = $('modal-title');
+  titleEl.replaceChildren(el('span', 'clip', title));
+  if (titleBadges) titleEl.append(titleBadges);
   $('modal-body').replaceChildren(content);
   $('modal').className = style;
   if (!$('modal').open) $('modal').showModal();
@@ -84,11 +86,115 @@ function confirmAction(title, message, label, task, extraNode = null) {
   $('confirmation').showModal();
 }
 document.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => b.closest('dialog').close()));
-document.querySelectorAll('dialog').forEach(dialog => dialog.addEventListener('close', () => {
-  if (dialog.contains($('toast'))) document.body.append($('toast'));
-  if (dialog === $('modal') && !dialog.open) $('modal-body').replaceChildren();
-  if (dialog === $('confirmation') && !dialog.open) $('confirm-extra').replaceChildren();
-}));
+document.querySelectorAll('dialog').forEach(dialog => {
+  let backdropDown = false;
+  dialog.addEventListener('pointerdown', event => {
+    backdropDown = event.target === dialog;
+  });
+  dialog.addEventListener('click', event => {
+    if (backdropDown && event.target === dialog) {
+      if (dialog === $('upload-dialog') && uploading) return;
+      dialog.close();
+    }
+    backdropDown = false;
+  });
+  dialog.addEventListener('close', () => {
+    closeCustomSelects();
+    if (dialog.contains($('toast'))) document.body.append($('toast'));
+    if (dialog === $('modal') && !dialog.open) $('modal-body').replaceChildren();
+    if (dialog === $('confirmation') && !dialog.open) $('confirm-extra').replaceChildren();
+  });
+});
+
+// Custom crafted dropdowns replacing unstyled OS <select> menus
+const openSelectMenus = new Set();
+function closeCustomSelects(except = null) {
+  for (const closeFn of [...openSelectMenus]) {
+    if (closeFn !== except) closeFn();
+  }
+}
+document.addEventListener('pointerdown', event => {
+  if (!event.target.closest('.cselect, .cselect-menu')) closeCustomSelects();
+});
+window.addEventListener('resize', () => closeCustomSelects());
+window.addEventListener('scroll', () => closeCustomSelects(), true);
+
+function enhanceSelect(select) {
+  if (select.dataset.enhanced) return;
+  select.dataset.enhanced = '1';
+  const wrap = el('div', 'cselect');
+  select.parentNode.insertBefore(wrap, select);
+  wrap.append(select);
+
+  const labelSpan = el('span', 'clip');
+  const trigger = el('button', 'cselect-btn', labelSpan, icon('down'));
+  trigger.type = 'button';
+  trigger.setAttribute('aria-haspopup', 'listbox');
+  trigger.setAttribute('aria-expanded', 'false');
+  wrap.append(trigger);
+
+  let menu = null;
+  const syncLabel = () => {
+    const opt = select.options[select.selectedIndex] || select.options[0];
+    labelSpan.textContent = opt ? opt.textContent : '';
+    trigger.disabled = select.disabled || Boolean(select.closest('fieldset:disabled'));
+  };
+  const closeMenu = () => {
+    if (!menu) return;
+    menu.remove();
+    menu = null;
+    trigger.setAttribute('aria-expanded', 'false');
+    openSelectMenus.delete(closeMenu);
+  };
+  const openMenu = () => {
+    closeCustomSelects(closeMenu);
+    menu = el('div', 'cselect-menu');
+    menu.setAttribute('role', 'listbox');
+    for (const opt of select.options) {
+      const item = el('button', 'cselect-opt', el('span', 'clip', opt.textContent), icon('check'));
+      item.type = 'button';
+      item.setAttribute('role', 'option');
+      item.setAttribute('aria-selected', String(opt.value === select.value));
+      item.addEventListener('click', () => {
+        select.value = opt.value;
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        syncLabel();
+        closeMenu();
+        trigger.focus();
+      });
+      menu.append(item);
+    }
+    const host = trigger.closest('dialog') || document.body;
+    host.append(menu);
+    const rect = trigger.getBoundingClientRect();
+    menu.style.minWidth = Math.max(rect.width, 132) + 'px';
+    menu.style.left = Math.min(rect.left, window.innerWidth - menu.offsetWidth - 8) + 'px';
+    const below = window.innerHeight - rect.bottom;
+    if (below < menu.offsetHeight + 12 && rect.top > menu.offsetHeight + 12) {
+      menu.style.top = (rect.top - menu.offsetHeight - 4) + 'px';
+    } else {
+      menu.style.top = (rect.bottom + 4) + 'px';
+    }
+    trigger.setAttribute('aria-expanded', 'true');
+    openSelectMenus.add(closeMenu);
+  };
+
+  trigger.addEventListener('click', () => {
+    if (menu) closeMenu();
+    else openMenu();
+  });
+  trigger.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && menu) {
+      event.stopPropagation();
+      closeMenu();
+    }
+  });
+  select.addEventListener('change', syncLabel);
+  const form = select.closest('form');
+  if (form) form.addEventListener('reset', () => requestAnimationFrame(syncLabel));
+  syncLabel();
+}
+document.querySelectorAll('select').forEach(enhanceSelect);
 async function copy(value, msg = '已复制') {
   try { await navigator.clipboard.writeText(value); }
   catch {
@@ -741,46 +847,89 @@ function mediaMarkdown(item) {
   return item.contentType.startsWith('video/') ? imageMarkup(item) : item.markdown;
 }
 function details(item) {
-  const meta = el('dl');
   const dimensions = el('dd', '', '—');
-  for (const [name, value] of [
-    ['Key', item.key], ['分组', item.group], ['尺寸', dimensions], ['体积', bytes(item.size)],
-    ['MIME', item.contentType], ['上传时间', date(item.uploaded)], ['上传者', item.owner],
-  ]) meta.append(el('dt', '', name), value instanceof Node ? value : el('dd', '', value));
-  const state = flags(item);
-  if (item.effectiveVisibility !== 'private') state.prepend(badge('公开', 'good'));
-  const info = el('div', 'stack', state, meta,
-    el('div', 'row wrap', button('复制直链', () => copy(item.url), 'button', 'link'),
-      button(item.contentType.startsWith('video/') ? 'PR 视频标签' : 'Markdown', () => copy(mediaMarkdown(item))),
-      button('HTML', () => copy(imageMarkup(item)))));
-  if (item.effectiveVisibility === 'private') info.append(el('small', '', item.visibility === 'private' ?
-    '私有文件需签名访问，普通直链不含签名。' : '路径策略要求签名访问。要公开此文件，请先移出私有路径。'));
-  const actions = el('div', 'row wrap');
+  const keyBtn = button(item.key, () => copy(item.key, 'Key 已复制'), 'mono-val');
+  keyBtn.title = '点击复制 Key';
+
+  // 分区 1：快捷复制（主行动区，主次分明）
+  const copySection = el('section', 'detail-section',
+    el('span', 'detail-label', '快捷复制'),
+    el('div', 'detail-copy-row',
+      button('复制直链', () => copy(item.url), 'button primary', 'link'),
+      button(item.contentType.startsWith('video/') ? 'PR 视频' : 'Markdown', () => copy(mediaMarkdown(item)), 'button', 'md'),
+      button('HTML', () => copy(imageMarkup(item)), 'button')));
+
+  // 分区 2：分享与外链（临时签名分段按钮 + 短链，告别无样式原生下拉）
+  let selectedTtl = '1h';
+  const ttlSeg = el('div', 'seg');
+  ttlSeg.setAttribute('role', 'group');
+  ttlSeg.setAttribute('aria-label', '签名有效期');
+  const ttlOptions = [['15m', '15分'], ['1h', '1时'], ['24h', '24时'], ['7d', '7天']];
+  for (const [val, label] of ttlOptions) {
+    const b = el('button', '', label);
+    b.type = 'button';
+    b.setAttribute('aria-pressed', String(val === selectedTtl));
+    b.addEventListener('click', () => {
+      selectedTtl = val;
+      for (const child of ttlSeg.children) child.setAttribute('aria-pressed', String(child === b));
+    });
+    ttlSeg.append(b);
+  }
+
   const output = el('div');
   output.hidden = true;
   function showUrl(url, label) {
     output.replaceChildren(result(url, label));
     output.hidden = false;
   }
-  const ttl = el('select', 'grow');
-  ttl.setAttribute('aria-label', '签名有效期');
-  for (const [key, label] of [['15m','15 分钟'],['1h','1 小时'],['24h','24 小时'],['7d','7 天']]) ttl.add(new Option(label, key));
-  ttl.value = '1h';
-  actions.append(ttl, button('生成签名外链', async () => {
-    const res = await api('/sign', 'POST', { key: item.key, ttl: ttl.value });
-    showUrl(res.url, '签名外链');
-  }));
-  if (linksAllowed()) actions.append(button('生成短链', async () => {
-    const { link } = await api('/links', 'POST', { target: item.key });
-    showUrl(link.shortUrl, '短链');
-    run(() => loadStats(true));
-  }));
-  info.append(actions, output);
 
-  const edit = el('div', 'row wrap');
+  const shareBox = el('div', 'detail-box',
+    el('div', 'detail-box-row',
+      ttlSeg,
+      button('签名外链', async () => {
+        const res = await api('/sign', 'POST', { key: item.key, ttl: selectedTtl });
+        showUrl(res.url, '签名外链');
+      }, 'button push', 'key')));
+
+  if (linksAllowed()) {
+    shareBox.append(
+      el('hr', 'detail-box-sep'),
+      el('div', 'detail-box-row',
+        el('small', 'grow', '生成简洁 /s/ 代理短链'),
+        button('生成短链', async () => {
+          const { link } = await api('/links', 'POST', { target: item.key });
+          showUrl(link.shortUrl, '短链');
+          run(() => loadStats(true));
+        }, 'button', 'link')));
+  }
+  shareBox.append(output);
+
+  const shareSection = el('section', 'detail-section',
+    el('span', 'detail-label', '临时签名与短链'),
+    shareBox);
+  if (item.effectiveVisibility === 'private') {
+    shareSection.append(el('small', '', item.visibility === 'private'
+      ? '私有文件需携带上方签名外链访问，普通直链返回 403。'
+      : '当前处于私有目录策略，需携带签名外链访问。'));
+  }
+
+  // 分区 3：紧凑文件属性
+  const meta = el('dl', 'detail-meta');
+  for (const [name, value] of [
+    ['路径', el('dd', '', keyBtn)],
+    ['分组', el('dd', '', item.group)],
+    ['尺寸', dimensions],
+    ['体积', el('dd', '', `${bytes(item.size)} · ${item.contentType}`)],
+    ['上传', el('dd', '', `${date(item.uploaded)} · ${item.owner}`)],
+  ]) meta.append(el('dt', '', name), value);
+
+  // 分区 4：访问控制与管理
+  const manageSection = el('section', 'detail-section detail-manage',
+    el('span', 'detail-label', '权限与管理'));
+
   async function patch(data) {
     const { object } = await api(objectPath(item.key), 'PATCH', data);
-    if (info.isConnected && $('modal').open) details(object);
+    if (panel.isConnected && $('modal').open) details(object);
     refreshObjects();
     notice('文件已更新');
   }
@@ -789,13 +938,13 @@ function details(item) {
     target.setAttribute('list', 'suggestions');
     target.setAttribute('aria-label', '目标分组');
     target.value = item.group;
-    info.append(el('div', 'row', target, button('移动分组', () => {
+    manageSection.append(el('div', 'detail-move', target, button('移动分组', () => {
       const moveToGroup = target.value.trim();
       if (!moveToGroup || moveToGroup === item.group) throw new Error('请选择或输入其他分组。');
       confirmAction('移动分组', '原有链接将失效。若目标路径已有同名文件，会被覆盖。', '确认移动', () => patch({ moveToGroup }));
     })));
   }
-  edit.append(
+  manageSection.append(el('div', 'row wrap',
     button(item.visibility === 'private' ? '设为公开' : '设为私有',
       () => patch({ visibility: item.visibility === 'private' ? 'public' : 'private' })),
     button(item.disabled ? '启用外链' : '禁用外链', () => patch({ disabled: !item.disabled })),
@@ -804,12 +953,15 @@ function details(item) {
       $('modal').close();
       refreshObjects();
       notice('文件已删除');
-    }), 'button danger push', 'trash'),
-  );
-  info.append(edit);
+    }), 'button danger push', 'trash')));
+
+  const panel = el('div', 'detail-panel', copySection, shareSection, meta, manageSection);
+  const stateBadges = flags(item);
+  if (item.effectiveVisibility !== 'private') stateBadges.prepend(badge('公开', 'good'));
+
   const content = document.createDocumentFragment();
-  content.append(preview(item, dimensions), info);
-  modal(fileName(item), content, 'detail');
+  content.append(preview(item, dimensions), panel);
+  modal(fileName(item), content, 'detail', stateBadges);
 }
 
 // The file picker, page drop and clipboard share one upload queue.
@@ -1089,8 +1241,8 @@ function fillPolicy(policy) {
 
   const collab = $('collab-policy');
   collab.elements.githubLoginEnabled.checked = Boolean(policy.githubLoginEnabled);
-  collab.elements.memberQuotaMb.value = policy.memberQuotaMb ?? 500;
-  collab.elements.memberMaxLinks.value = policy.memberMaxLinks ?? 50;
+  collab.elements.memberQuotaMb.value = policy.memberQuotaMb ?? 1024;
+  collab.elements.memberMaxLinks.value = policy.memberMaxLinks ?? 500;
 }
 submit($('policy'), async form => {
   const fields = form.elements;

@@ -207,7 +207,7 @@
             <div class="columns-3">
               <label>协作者名称<input name="displayName" required maxlength="48" placeholder="如 Alice 或 小红"></label>
               <label>专属目录名（可选）<input name="username" maxlength="36" placeholder="默认自动生成，对应 u/<名>/"></label>
-              <label>个人空间限额 MB（可选）<input name="quotaMb" type="number" min="0" max="100000" placeholder="继承全局默认"></label>
+              <label>个人空间限额 MB（可选）<input name="quotaMb" type="number" min="0" max="100000" placeholder="默认 1024 (1 GB)"></label>
             </div>
             <button class="button primary push"><svg><use href="#i-plus"/></svg>新建密钥用户</button>
           </form>
@@ -248,7 +248,7 @@
     </form>
   </dialog>
   <dialog id="modal" aria-labelledby="modal-title">
-    <div class="row modal-head"><h2 id="modal-title" class="clip"></h2><button type="button" class="icon push" data-close aria-label="关闭"><svg><use href="#i-x"/></svg></button></div>
+    <div class="row modal-head"><h2 id="modal-title" class="modal-head-main"></h2><button type="button" class="icon push" data-close aria-label="关闭"><svg><use href="#i-x"/></svg></button></div>
     <div id="modal-body" class="stack"></div>
   </dialog>
   <dialog id="confirmation" aria-labelledby="confirm-title">

@@ -96,7 +96,7 @@ $CFBED stats --json
 
 # Collaborator management (admin role only)
 $CFBED user list --json
-$CFBED user create "Alice" --username alice --quota 500 --json
+$CFBED user create "Alice" --username alice --quota 1024 --json
 $CFBED user secret <userId> --json
 $CFBED user reset <userId> --json
 $CFBED user remove <userId> --purge-files --json

@@ -55,8 +55,8 @@ export const R2_FREE_TIER = {
 
 export const DEFAULT_SHORT_LINK_PREFIX = '/s/';
 export const DEFAULT_CACHE_MAX_AGE = 2_592_000; // 30 days
-export const DEFAULT_MEMBER_QUOTA_MB = 500;     // 协作者默认单人空间软限额 500 MB (0 = 不限)
-export const DEFAULT_MEMBER_MAX_LINKS = 50;     // 协作者默认单人短链软上限 50 条 (0 = 禁止, -1 = 不限)
+export const DEFAULT_MEMBER_QUOTA_MB = 1024;    // 协作者默认单人空间软限额 1 GB (1024 MB，0 = 不限)
+export const DEFAULT_MEMBER_MAX_LINKS = 500;    // 协作者默认单人短链软上限 500 条 (0 = 禁止, -1 = 不限)
 export const MAX_UPLOAD_BYTES = 95 * 1024 * 1024; // 95 MiB streaming via Worker (direct R2 supports up to 5 GiB)
 export const STATS_CACHE_TTL_MS = 20_000;
 export const CLI_AUTH_TTL_SEC = 600; // 10 分钟一次性终端登录票据
